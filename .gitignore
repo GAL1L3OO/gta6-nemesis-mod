@@ -1,0 +1,34 @@
+# Rust / Cargo build outputs
+/target/
+
+# CMake / Ninja / MSVC build outputs
+/nemesis_mod/build/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.asi
+*.dll
+*.exe
+
+# Third-party dependencies (clonar ViceHook localmente em deps/vicehook)
+/deps/
+
+# Reverse-engineering dumps / game binary strings (nunca subir para o GitHub)
+/re/
+
+# Pacotes de distribuicao / backup local
+/output/
+*.zip
+
+# Estado runtime salvo pelo mod
+nemesis_state.json
+nemesis_roster.txt
+
+# Arquivos temporarios de IDE / OS
+.vscode/
+.vs/
+*.user
+Thumbs.db
+.DS_Store

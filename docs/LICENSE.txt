@@ -1,0 +1,23 @@
+Nemesis System Mod for GTA VI (nemesis_mod.asi + nemesis_core.dll)
+Copyright (C) 2026 LucVoid. All Rights Reserved.
+
+AVISO DE AUTORIA E USO
+----------------------
+Este mod (codigo-fonte, binarios compilados nemesis_mod.asi e nemesis_core.dll,
+e documentacao) e de autoria exclusiva de LucVoid.
+
+Permitido:
+- Uso pessoal e testes offline no Story Mode do GTA VI (via VODKA + ViceHook).
+- Compartilhamento privado apenas com autorizacao expressa do autor.
+
+Proibido sem autorizacao previa por escrito de LucVoid:
+- Republicar, reenviar (reupload) ou hospedar os arquivos em sites de mods,
+  servidores publicos de Discord, YouTube, repositorios ou pacotes de terceiros.
+- Modificar, remover ou alterar creditos, metadados de autoria ou assinaturas
+  nos arquivos compilados.
+- Reivindicar autoria ou comercializar este mod ou derivados dele.
+
+Nota sobre terceiros:
+- ViceHook.dll e ViceMenu.asi pertencem aos respectivos autores do projeto
+  ViceHook (https://github.com/0x000NULL/vicehook) e sao incluidos neste pacote
+  apenas para conveniencia de instalacao nos testes entre amigos.

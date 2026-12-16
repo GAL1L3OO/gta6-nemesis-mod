@@ -1,0 +1,19 @@
+[package]
+name = "nemesis_host"
+version = "0.2.0"
+edition = "2024"
+
+[[bin]]
+name = "nemesis_host"
+path = "src/main.rs"
+
+[dependencies]
+nemesis_bridge = { path = "../nemesis_bridge" }
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+
+[profile.dev]
+opt-level = 0
+panic = "unwind"
