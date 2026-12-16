@@ -1,4 +1,4 @@
-# Instalador automatico do Nemesis System Mod v0.4 + ViceHook para VODKA
+# Instalador automatico do Nemesis System Mod v0.5 by LucVoid + ViceHook para VODKA
 $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -10,7 +10,7 @@ if (-not (Test-Path $pkgMods)) {
     exit 1
 }
 
-Write-Host "=== Instalador Nemesis System Mod v0.4 by LucVoid (GTA VI + VODKA + ViceHook) ===" -ForegroundColor Cyan
+Write-Host "=== Instalador Nemesis System Mod v0.5 by LucVoid (GTA VI + VODKA + ViceHook) ===" -ForegroundColor Cyan
 $defaultMods = Read-Host "Cole o caminho da sua pasta 'mods' do VODKA (ex: C:\Games\GTA6...\vodka-win64\mods)"
 
 if ([string]::IsNullOrWhiteSpace($defaultMods)) {
