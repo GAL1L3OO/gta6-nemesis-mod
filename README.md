@@ -21,7 +21,8 @@ Um sistema **Nemesis** completo criado do zero para o **GTA VI**. Em vez de NPCs
   - **Leal:** ao ser derrotado, aumenta o rancor (`+6`) dos demais rivais da mesma categoria.
 - **Sucessão:** derrubar um líder nível 4 promove automaticamente o próximo rival da mesma facção para preencher o vácuo de poder.
 
-### 3. Feed de Leonida & Configurações Modulares (`F8`)
+### 3. Feed de Leonida, Configurações Modulares & Multi-Idioma (`F8`)
+- **Suporte a 5 Idiomas (troca instantânea em tempo real):** **Português (BR), English (US), Español, Français e Deutsch** — alterne direto em `F8 → Configurações, Presets & Idioma` com salvamento automático.
 - **Feed de Leonida (Notícias & Dossiê):** aba dedicada no menu `F8` registrando os últimos eventos, promoções, fugas, abates e sucessões.
 - **Configurações & Presets (`COMPLETO` / `LEVE`):** ative ou desative módulos individualmente (*Cartão ao Mirar, Emboscadas Automáticas, Polícia Nemesis, Operações Ilegais & Missões, Lojas & Civis, Moral em Combate*).
 - **Salvamento Assíncrono:** gravação em segundo plano (sem travadinhas durante tiroteios) + limite automático de cache.
