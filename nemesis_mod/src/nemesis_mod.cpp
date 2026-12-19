@@ -1632,7 +1632,8 @@ static bool snapToSafeGround(const Vector3& raw, Vector3& outPos) {
     outPos = raw;
     if (nativeExists(0x75BE663549E37178ull)) {
         Vector3 safe{};
-        if (PATHFIND::GET_SAFE_COORD_FOR_PED(raw, TRUE, reinterpret_cast<uint64_t>(&safe), 16)) {
+        if (PATHFIND::GET_SAFE_COORD_FOR_PED(raw, TRUE, reinterpret_cast<uint64_t>(&safe), 16) &&
+            std::fabs(safe.z - raw.z) <= 2.5f) {
             outPos = safe;
             return true;
         }
@@ -1640,7 +1641,9 @@ static bool snapToSafeGround(const Vector3& raw, Vector3& outPos) {
     if (nativeExists(0x9CE61954D5D63565ull)) {
         float gz = raw.z;
         Vector3 normal{};
-        if (MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD(Vector3{raw.x, raw.y, raw.z + 18.0f}, reinterpret_cast<uint64_t>(&gz), reinterpret_cast<uint64_t>(&normal))) {
+        // Checa apenas +2.5m acima do nivel da rua (nunca +18m) para evitar spawn em telhados
+        if (MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD(Vector3{raw.x, raw.y, raw.z + 2.5f}, reinterpret_cast<uint64_t>(&gz), reinterpret_cast<uint64_t>(&normal)) &&
+            std::fabs(gz - raw.z) <= 2.5f) {
             outPos.z = gz + 0.25f;
             return true;
         }
@@ -1651,35 +1654,35 @@ static bool snapToSafeGround(const Vector3& raw, Vector3& outPos) {
 static void findSmartSpawnCoord(Ped me, bool isAutomatic, Vector3& outPos, float& outHeading) {
     Vector3 myPos = ENTITY::GET_ENTITY_COORDS(me, TRUE);
     float myHeading = ENTITY::GET_ENTITY_HEADING(me);
-    float minDist = isAutomatic ? 24.0f : 15.0f;
-    float maxDist = isAutomatic ? 46.0f : 26.0f;
+    float minDist = isAutomatic ? 24.0f : 14.0f;
+    float maxDist = isAutomatic ? 44.0f : 24.0f;
 
-    for (int attempt = 0; attempt < 6; ++attempt) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
         float dist = randFloat(minDist, maxDist);
         float angleDeg = isAutomatic
             ? (myHeading + randFloat(45.0f, 315.0f))
-            : (myHeading + randFloat(-75.0f, 75.0f));
+            : (myHeading + randFloat(-65.0f, 65.0f));
         float rad = angleDeg * 0.0174532925f;
-        Vector3 raw{myPos.x - std::sin(rad) * dist, myPos.y + std::cos(rad) * dist, myPos.z + 1.0f};
+        Vector3 raw{myPos.x - std::sin(rad) * dist, myPos.y + std::cos(rad) * dist, myPos.z};
         Vector3 candidate{};
         bool snapped = snapToSafeGround(raw, candidate);
         float dx = candidate.x - myPos.x;
         float dy = candidate.y - myPos.y;
         float d2 = dx * dx + dy * dy;
-        if (snapped && d2 >= 144.0f) {
+        if (snapped && d2 >= 120.0f && std::fabs(candidate.z - myPos.z) <= 2.5f) {
             outPos = candidate;
             outHeading = std::atan2(myPos.x - candidate.x, myPos.y - candidate.y) * 57.2957795f;
             return;
         }
     }
-    outPos = ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(me, Vector3{randFloat(-6.0f, 6.0f), minDist, 0.0f});
-    snapToSafeGround(outPos, outPos);
+    outPos = ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(me, Vector3{randFloat(-5.0f, 5.0f), minDist, 0.0f});
+    if (!snapToSafeGround(outPos, outPos)) {
+        outPos.z = myPos.z;
+    }
     outHeading = myHeading + 180.0f;
 }
 
 static void spawnRivalByCategory(int wantCategory, bool isAutomatic) {
-    clearActiveRival(false);
-
     Ped me = PLAYER::PLAYER_PED_ID();
     Vector3 myPos = ENTITY::GET_ENTITY_COORDS(me, TRUE);
     int curTerr = detectTerritoryFromCoords(myPos);
@@ -1700,7 +1703,7 @@ static void spawnRivalByCategory(int wantCategory, bool isAutomatic) {
     Ped spawned{};
     bool reusedLoadedNpc = false;
 
-    // v1.0 Pool Organico: tenta primeiro vincular um NPC ja carregado no mapa (evita spawn artificial do nada)
+    // Pool Organico: procura um NPC REAL dessa faccao ja carregado pelo jogo na area
     if (nativeExists(0x8173B594DC070A03ull)) {
         struct { int count; int pad; Entity peds[24]; } nearBuf{};
         nearBuf.count = 24;
@@ -1722,6 +1725,14 @@ static void spawnRivalByCategory(int wantCategory, bool isAutomatic) {
             }
         }
     }
+
+    // Emboscadas automaticas NUNCA criam inimigos de faccao do nada em lugares aleatorios (ex: spas/praias).
+    // Elas so ativam quando o proprio jogo ja carregou membros reais daquela faccao no local.
+    if (isAutomatic && !reusedLoadedNpc) {
+        return;
+    }
+
+    clearActiveRival(false);
 
     Vector3 at = ENTITY::DOES_ENTITY_EXIST(spawned) ? ENTITY::GET_ENTITY_COORDS(spawned, TRUE) : Vector3{};
     float spawnHeading = 0.0f;
@@ -1750,7 +1761,7 @@ static void spawnRivalByCategory(int wantCategory, bool isAutomatic) {
         TASK::TASK_COMBAT_PED(spawned, me, 0, 0, 16, 0);
     }
 
-    int escortCount = (r.rank >= 4) ? 1 : 0;
+    int escortCount = (!isAutomatic && r.rank >= 4) ? 1 : 0;
     uint64_t escortModel = (r.category == CAT_POLICE)     ? kModelCopBike
                          : (r.category == CAT_SHOP)       ? kModelBouncerHigh
                          : (r.category == CAT_STREET)     ? kModelStreetCrimC
@@ -2713,21 +2724,6 @@ static void drawNameCardOnTarget(Ped me, int curTerr) {
 static void drawHudAndMenu() {
     // Popups nativos estilo GTA VI (canto superior esquerdo)
     g_popups.draw();
-
-    // Barra de Honra RDR2 (aparece brevemente ao mudar de honra ou com menu aberto)
-    ULONGLONG nowHud = GetTickCount64();
-    if (g_menuOpen || nowHud < g_honorHudUntilMs) {
-        const float hx = 0.38f, hy = 0.945f, hw = 0.24f, hh = 0.012f;
-        drawRect(hx - 0.004f, hy - 0.022f, hw + 0.008f, hh + 0.028f, 0x0B0F17CC);
-        drawRect(hx, hy, hw, hh, 0x334155FF);
-        float norm = static_cast<float>(g_honor + 100) / 200.0f;
-        drawRect(hx + hw * norm - 0.004f, hy - 0.003f, 0.008f, hh + 0.006f,
-                 g_honor >= 0 ? leonida::kColHonorGood : leonida::kColHonorBad);
-        char hTxt[64];
-        std::snprintf(hTxt, sizeof(hTxt), "HONRA: %+d (%s)", g_honor,
-                      g_honor >= 30 ? "Honrado" : (g_honor <= -30 ? "Fora-da-Lei" : "Neutro"));
-        drawTextFont(hTxt, hx, hy - 0.020f, 0.0125f, 0xE2E8F0FF, 0, 2);
-    }
 
     Ped me = PLAYER::PLAYER_PED_ID();
     int curTerr = detectTerritoryFromCoords(ENTITY::GET_ENTITY_COORDS(me, TRUE));
