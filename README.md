@@ -15,11 +15,11 @@
 - **Retorno Orgânico & Otimização**:
   - Input e HUD a 60+ FPS (`WAIT(0)`), lógica de mundo em tick desacoplado de `350ms`.
   - Polícia Nemesis entra apenas durante perseguições reais (`2+★`) usando policiais já carregados pelo jogo.
-  - **Interior Safety**: pausa retornos dentro de interiores (`GET_INTERIOR_FROM_ENTITY`).
+  - **Interior Safety & Proteção de Missões/Golpes**: pausa retornos e bloqueia provocações dentro de interiores/lojas (`GET_INTERIOR_FROM_ENTITY`) e ignora estritamente NPCs de missão (`IS_ENTITY_A_MISSION_ENTITY`) em combates, provocações e retornos para nunca interferir em assaltos ou cenas da história.
   - **Disfarce de Veículo & Despawn Limpo**: dirigir dificulta reconhecimento; rivais a mais de `155m` por `10s` são liberados de forma limpa (`TASK_WANDER_STANDARD` + `SET_PED_AS_NO_LONGER_NEEDED`).
   - **Memory Decay**: o rancor esfria gradualmente conforme o relógio do jogo avança.
 - **UI Minimalista estilo GTA VI (`leonida_ui.h`)**: toasts translúcidos discretos no canto superior esquerdo, Name Card compacto ao mirar e Dossiê enxuto no **`F8`** (sem conflito com `F4` do ViceMenu nem `F11` Noclip do ViceHook).
-- **Configuração editável (`nemesis_config.ini`)**: ajuste tick, cooldown, limite de Nemesis, nível de notificação e tecla do menu, recarregando ao vivo dentro do jogo.
+- **Configuração editável (`nemesis_config.ini`)**: ajuste tick, cooldown, limite de Nemesis, nível de notificação, tecla do menu (`menu_key_vk=119`) e ativação da provocação (`provoke_enabled=1`), recarregando ao vivo dentro do jogo.
 
 ## Controles In-Game
 
