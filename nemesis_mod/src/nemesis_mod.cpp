@@ -110,12 +110,8 @@ struct ProvokedNpcState {
 };
 
 // ============================================================================
-// Hashes reais de armas e modelos do GTA VI (classificacao estrita por modelo)
+// Hashes reais de modelos do GTA VI (classificacao estrita por modelo)
 // ============================================================================
-static constexpr uint32_t kWeaponPistol  = 0x63701876u; // Duke 1922 Pistol
-static constexpr uint32_t kWeaponSmg     = 0x5EA6E528u; // BZI Vatra SMG
-static constexpr uint32_t kWeaponShotgun = 0x62315124u; // Kozlov KVGA-12
-static constexpr uint32_t kWeaponRifle   = 0x298D4E30u; // Duke 556 Rifle
 
 // Policia & SWAT
 static constexpr uint64_t kModelCopMale   = 0x905A787467808668ull;
@@ -182,7 +178,6 @@ static ULONGLONG g_activeFarSinceMs = 0;
 
 // Monitoramento organico do mundo
 static bool        g_playerWasDead = false;
-static Ped         g_watchedPed{};
 static uint64_t    g_watchedModelKey = 0;
 static int         g_watchedCategory = CAT_STREET;
 static std::string g_watchedFaction;
@@ -260,17 +255,6 @@ static uint32_t categoryColor(int cat) {
     }
 }
 
-static uint32_t weaponForRank(int cat, int rank) {
-    if (cat == CAT_POLICE) {
-        if (rank >= 4) return kWeaponRifle;
-        if (rank >= 3) return kWeaponShotgun;
-        return kWeaponPistol;
-    }
-    if (rank >= 4) return kWeaponRifle;
-    if (rank >= 3) return kWeaponShotgun;
-    if (rank >= 2) return kWeaponSmg;
-    return kWeaponPistol;
-}
 
 static std::string generateRivalName(int cat, uint64_t seed) {
     static const char* kPoliceNames[] = {
@@ -506,7 +490,7 @@ static bool loadNemesisCore() {
 // Helpers de Nativas (seguros e verificados)
 // ============================================================================
 static uint64_t getEntityModel64(Entity e) {
-    if (!ENTITY::DOES_ENTITY_EXIST(e) || !nativeExists(0xA691AB3F8E47D276ull)) return 0;
+    if (!ENTITY::DOES_ENTITY_EXIST(e) || !nativeExists(0x6DEF2C9A2589560Cull)) return 0;
     return static_cast<uint64_t>(ENTITY::GET_ENTITY_MODEL(e));
 }
 
@@ -525,7 +509,7 @@ static bool isPlayerInVehicle(Ped me) {
 }
 
 static Entity getPlayerAimedPed(Ped me) {
-    if (nativeExists(0x64C129534DC77AFDull)) {
+    if (nativeExists(0xF47CF152597E83EEull)) {
         Entity target{};
         if (PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT(0, reinterpret_cast<uint64_t>(&target)) &&
             ENTITY::DOES_ENTITY_EXIST(target) && target != me && !ENTITY::IS_ENTITY_DEAD(target) &&
@@ -533,7 +517,7 @@ static Entity getPlayerAimedPed(Ped me) {
             return target;
         }
     }
-    if (nativeExists(0x8837C0A8C723C972ull)) {
+    if (nativeExists(0x6637598F5199C222ull)) {
         Entity target{};
         if (PLAYER::GET_PLAYER_TARGET_ENTITY(0, reinterpret_cast<uint64_t>(&target)) &&
             ENTITY::DOES_ENTITY_EXIST(target) && target != me && !ENTITY::IS_ENTITY_DEAD(target) &&
@@ -569,23 +553,23 @@ static void clearActiveRival() {
 }
 
 static int buffRivalPed(Ped p, const RivalProfile& r) {
-    int baseHp = 190 + (r.rank * 45) + (r.scars * 12);
+    int baseHp = 210 + (r.rank * 55) + (r.scars * 15);
+    if (r.category == CAT_POLICE) baseHp += 30;
     if (r.temperament == TEMP_AGGRESSIVE) baseHp += 35;
-    if (nativeExists(0x13275C57B4CF99ECull)) ENTITY::SET_ENTITY_MAX_HEALTH(p, baseHp);
-    if (nativeExists(0xD3B46F5AA58B030Eull)) ENTITY::SET_ENTITY_HEALTH(p, baseHp, 0, 0);
-    if (nativeExists(0xF5F5113792822C42ull)) {
-        int armor = (r.category == CAT_POLICE ? 35 : 15) + (r.rank * 15);
-        PED::SET_PED_ARMOUR(p, armor > 100 ? 100 : armor);
-    }
-    if (nativeExists(0x31E49B3380E9F154ull)) {
+    if (nativeExists(0x7A68274AE9918309ull)) ENTITY::SET_ENTITY_MAX_HEALTH(p, baseHp);
+    if (nativeExists(0x742054EA53D89812ull)) ENTITY::SET_ENTITY_HEALTH(p, baseHp, Entity{}, FALSE, FALSE);
+    if (nativeExists(0xE2B62149851047A3ull)) {
         PED::SET_PED_ACCURACY(p, clampInt(32 + r.rank * 10, 30, 75));
     }
     return baseHp;
 }
 
-static void equipRivalWeapon(Ped p, uint32_t weaponHash) {
-    if (nativeExists(0xD4B65FA968BA0E38ull)) {
-        WEAPON::GIVE_WEAPON_TO_PED(p, static_cast<Hash>(weaponHash), 180, FALSE, TRUE);
+static void equipRivalBestWeapon(Ped p) {
+    if (nativeExists(0x7477751D7B7C1671ull) && nativeExists(0xAB6883F352096D4Dull)) {
+        Hash best = WEAPON::GET_BEST_PED_WEAPON(p, FALSE, FALSE);
+        if (best != 0) {
+            WEAPON::SET_CURRENT_PED_WEAPON(p, best, TRUE, 0, FALSE, FALSE, 0);
+        }
     }
 }
 
@@ -650,7 +634,7 @@ static void bindLoadedPedAsActiveNemesis(Ped target, int rivalIdx, Ped me, bool 
     RivalProfile& r = g_rivals[rivalIdx];
 
     g_activeMaxHp = buffRivalPed(target, r);
-    equipRivalWeapon(target, weaponForRank(r.category, r.rank));
+    equipRivalBestWeapon(target);
     if (nativeExists(0xF8453B7B0E991B7Bull)) {
         TASK::TASK_COMBAT_PED(target, me, 0, 0, 16, 0);
     }
@@ -802,9 +786,9 @@ static void pollGamepad(ULONGLONG now) {
     static ULONGLONG lastPadMs = 0;
     VhPad pad{};
     if (!leonida::readMergedPad(&pad)) return;
-    bool ltHeld = (pad.bLeftTrigger > 80);
-    WORD pressed = static_cast<WORD>(pad.wButtons & ~g_prevPadButtons);
-    g_prevPadButtons = pad.wButtons;
+    bool ltHeld = (pad.leftTrigger > 80);
+    WORD pressed = static_cast<WORD>(pad.buttons & ~g_prevPadButtons);
+    g_prevPadButtons = pad.buttons;
     if (!ltHeld || (now - lastPadMs < 260)) return;
     if (pressed & leonida::kPadX) { g_pendingProvoke = true; lastPadMs = now; }
     else if (pressed & leonida::kPadA) { g_pendingDefuse = true; lastPadMs = now; }
@@ -930,7 +914,6 @@ static void tickWorld() {
                    std::string(dynamicTitleForRival(r)) + " | " + r.faction,
                    categoryColor(r.category), 3800, true);
             g_watchedModelKey = 0;
-            g_watchedPed = Ped{};
         }
         clearActiveRival();
         return;
@@ -984,18 +967,17 @@ static void tickWorld() {
     }
 
     // 5. Observa combate real contra NPCs do mundo (ignora NPCs de missao/golpe para nunca quebrar a historia)
-    if (!playerDead && nativeExists(0x58807E9B3CC54789ull) && nativeExists(0x705FE49B8DEFB065ull)) {
+    if (!playerDead && nativeExists(0x58807E9B3CC54789ull) && nativeExists(0xEEBC537984918413ull)) {
         Ped nearPed{};
         if (PED::GET_CLOSEST_PED(myPos, 18.0f, TRUE, TRUE, reinterpret_cast<uint64_t>(&nearPed), FALSE, TRUE, -1, 0) &&
             ENTITY::DOES_ENTITY_EXIST(nearPed) && nearPed != me && !isMissionEntitySafe(nearPed)) {
-            bool damagedByMe = (ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(nearPed, me, TRUE) != FALSE);
-            bool damagedMe   = (ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(me, nearPed, TRUE) != FALSE);
+            bool damagedByMe = (ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(nearPed, me, TRUE, TRUE) != FALSE);
+            bool damagedMe   = (ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(me, nearPed, TRUE, TRUE) != FALSE);
             if (damagedByMe || damagedMe) {
                 uint64_t mk = getEntityModel64(nearPed);
                 int cat = CAT_STREET;
                 std::string fac;
                 classifyPedModel(mk, wanted, cat, fac);
-                g_watchedPed = nearPed;
                 g_watchedModelKey = mk;
                 g_watchedCategory = cat;
                 g_watchedFaction = fac;
@@ -1141,7 +1123,7 @@ static void drawHudAndDossier() {
 // ============================================================================
 // Teclado, Unload e Entrypoint ViceHook
 // ============================================================================
-static void onKey(DWORD key, WORD, BYTE, BOOL isExtended, BOOL, BOOL isUpNow) {
+static void onKey(DWORD key, WORD, BYTE, BOOL isExtended, BOOL, BOOL, BOOL isUpNow) {
     (void)isExtended;
     if (isUpNow || !g_signatureValid) return;
 
