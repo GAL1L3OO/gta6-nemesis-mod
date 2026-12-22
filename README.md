@@ -18,14 +18,14 @@
   - **Interior Safety**: pausa retornos dentro de interiores (`GET_INTERIOR_FROM_ENTITY`).
   - **Disfarce de Veículo & Despawn Limpo**: dirigir dificulta reconhecimento; rivais a mais de `155m` por `10s` são liberados de forma limpa (`TASK_WANDER_STANDARD` + `SET_PED_AS_NO_LONGER_NEEDED`).
   - **Memory Decay**: o rancor esfria gradualmente conforme o relógio do jogo avança.
-- **UI Minimalista estilo GTA VI (`leonida_ui.h`)**: toasts translúcidos discretos no canto superior esquerdo, Name Card compacto ao mirar e Dossiê enxuto no **`F11`** (sem conflito com `F8` do VODKA ou `F4` do ViceMenu).
+- **UI Minimalista estilo GTA VI (`leonida_ui.h`)**: toasts translúcidos discretos no canto superior esquerdo, Name Card compacto ao mirar e Dossiê enxuto no **`F8`** (sem conflito com `F4` do ViceMenu nem `F11` Noclip do ViceHook).
 - **Configuração editável (`nemesis_config.ini`)**: ajuste tick, cooldown, limite de Nemesis, nível de notificação e tecla do menu, recarregando ao vivo dentro do jogo.
 
 ## Controles In-Game
 
 | Tecla / Controle | Ação |
 | :--- | :--- |
-| `F11` | Abre / fecha o Dossiê **Leonida Nemesis v1.0** *(configurável via `menu_key_vk` no `nemesis_config.ini`)* |
+| `F8` | Abre / fecha o Dossiê **Leonida Nemesis v1.0** *(configurável via `menu_key_vk=119` no `nemesis_config.ini`)* |
 | `T` ou `LT + X` | Provoca o NPC mirado ou próximo (`+25%` de tensão até virar Nemesis em `100%`) |
 | `Y` ou `LT + A` | Acalma o NPC provocado (`-35%` de tensão) |
 | `Setas ↑ / ↓` | Navega no Dossiê |

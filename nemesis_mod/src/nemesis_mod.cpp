@@ -5,7 +5,7 @@
 // - ZERO quadrantes de mapa chutando gangues: classificacao estrita por hash real de modelo
 // - Maximo de 5 Nemesis memoraveis com Titulos Dinamicos, Cicatrizes, Nivel (1-4) e Moral
 // - Tick de logica desacoplado (350ms), Interior Safety, Disfarce de Veiculo e Memory Decay
-// - UI minimalista estilo GTA VI (leonida_ui.h) + Dossie enxuto em F11 (sem conflito com VODKA F8)
+// - UI minimalista estilo GTA VI (leonida_ui.h) + Dossie enxuto em F8 (sem conflito com F11 Noclip)
 #include "natives.h"
 #include "nemesis_api.h"
 #include "leonida_ui.h"
@@ -165,7 +165,7 @@ static int  g_cfgMaxNemeses       = 5;
 static int  g_cfgNotifyLevel      = 1;     // 0=Silencioso, 1=Eventos Principais, 2=Completo
 static bool g_cfgInteriorSafety   = true;
 static bool g_cfgNameCard         = true;
-static int  g_cfgMenuKeyVk        = VK_F11; // Sem conflito com VODKA (F8) nem ViceMenu (F4)
+static int  g_cfgMenuKeyVk        = VK_F8;  // F8 (VK 119) - sem conflito com F4 (ViceMenu) nem F11 (Noclip)
 
 static leonida::NativePopupQueue g_popups;
 static std::vector<RivalProfile> g_rivals;
@@ -195,7 +195,7 @@ static ULONGLONG g_lastDecayRealMs  = 0;
 static int       g_lastDecayClockHr = -1;
 static WORD      g_prevPadButtons   = 0;
 
-// Dossie Minimalista (F11)
+// Dossie Minimalista (F8)
 static bool g_menuOpen      = false;
 static bool g_showingRoster = false;
 static bool g_confirmReset  = false;
@@ -336,7 +336,7 @@ static void writeDefaultIni(const std::string& path) {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return;
     f << "# Leonida Nemesis v1.0 - Configuracao (by LucVoid)\n";
-    f << "# Edite e recarregue no jogo em: F11 -> Recarregar nemesis_config.ini\n\n";
+    f << "# Edite e recarregue no jogo em: F8 -> Recarregar nemesis_config.ini\n\n";
     f << "[Nemesis]\n";
     f << "logic_tick_ms=" << g_cfgLogicTickMs << "\n";
     f << "return_cooldown_sec=" << g_cfgReturnCooldownS << "\n";
@@ -1005,7 +1005,7 @@ static void tickWorld() {
 }
 
 // ============================================================================
-// HUD Minimalista estilo GTA VI + Dossie F11
+// HUD Minimalista estilo GTA VI + Dossie F8
 // ============================================================================
 static void drawNameCard() {
     if (!g_cfgNameCard || g_menuOpen) return;
@@ -1122,7 +1122,7 @@ static void drawHudAndDossier() {
         drawTextFont(items[i].c_str(), x + 0.012f, ry + 0.004f, 0.0132f,
                      (i == g_selected) ? 0xFFFFFFFF : 0xE2E8F0FF, 0, 0);
     }
-    drawTextFont("Setas: Navegar | Enter: OK | F11: Fechar", x + 0.010f, y + totalH - 0.022f, 0.0108f, 0x94A3B8FF, 0, 0);
+    drawTextFont("Setas: Navegar | Enter: OK | F8: Fechar", x + 0.010f, y + totalH - 0.022f, 0.0108f, 0x94A3B8FF, 0, 0);
 }
 
 // ============================================================================
