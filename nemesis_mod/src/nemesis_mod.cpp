@@ -164,6 +164,7 @@ static int  g_cfgMemoryDecayHours = 6;
 static int  g_cfgMaxNemeses       = 5;
 static int  g_cfgNotifyLevel      = 1;     // 0=Silencioso, 1=Eventos Principais, 2=Completo
 static bool g_cfgInteriorSafety   = true;
+static bool g_cfgProvokeEnabled   = true;
 static bool g_cfgNameCard         = true;
 static int  g_cfgMenuKeyVk        = VK_F8;  // F8 (VK 119) - sem conflito com F4 (ViceMenu) nem F11 (Noclip)
 
@@ -344,6 +345,7 @@ static void writeDefaultIni(const std::string& path) {
     f << "max_nemeses=" << g_cfgMaxNemeses << "\n";
     f << "notify_level=" << g_cfgNotifyLevel << "\n";
     f << "interior_safety=" << (g_cfgInteriorSafety ? 1 : 0) << "\n";
+    f << "provoke_enabled=" << (g_cfgProvokeEnabled ? 1 : 0) << "\n";
     f << "name_card=" << (g_cfgNameCard ? 1 : 0) << "\n";
     f << "menu_key_vk=" << g_cfgMenuKeyVk << "\n";
 }
@@ -372,6 +374,7 @@ static void loadIni(bool silent) {
                                             g_cfgMaxNemeses = clampInt(iv, 3, 12);
         else if (k == "notify_level")       g_cfgNotifyLevel = clampInt(iv, 0, 2);
         else if (k == "interior_safety")    g_cfgInteriorSafety = (iv != 0);
+        else if (k == "provoke_enabled")    g_cfgProvokeEnabled = (iv != 0);
         else if (k == "name_card")          g_cfgNameCard = (iv != 0);
         else if (k == "menu_key_vk")        g_cfgMenuKeyVk = clampInt(iv, 0x08, 0xFE);
     }
@@ -505,6 +508,11 @@ static bool loadNemesisCore() {
 static uint64_t getEntityModel64(Entity e) {
     if (!ENTITY::DOES_ENTITY_EXIST(e) || !nativeExists(0xA691AB3F8E47D276ull)) return 0;
     return static_cast<uint64_t>(ENTITY::GET_ENTITY_MODEL(e));
+}
+
+static bool isMissionEntitySafe(Entity e) {
+    if (!ENTITY::DOES_ENTITY_EXIST(e) || !nativeExists(0xB24B442EEC7E6F09ull)) return false;
+    return ENTITY::IS_ENTITY_A_MISSION_ENTITY(e) != FALSE;
 }
 
 static bool isPlayerInSafeInterior(Ped me) {
@@ -684,6 +692,7 @@ static bool tryOrganicReturn(Ped me, int wanted, ULONGLONG now) {
     for (int i = 0; i < n; ++i) {
         Ped cand = nearBuf.peds[i];
         if (!ENTITY::DOES_ENTITY_EXIST(cand) || cand == me || ENTITY::IS_ENTITY_DEAD(cand)) continue;
+        if (isMissionEntitySafe(cand)) continue;
 
         uint64_t mk = getEntityModel64(cand);
         int ccat = CAT_STREET;
@@ -735,6 +744,7 @@ static Ped resolveInteractionTarget(Ped me, const Vector3& myPos) {
 
 static void handleDefuse(Ped target, ULONGLONG now) {
     if (!ENTITY::DOES_ENTITY_EXIST(target) || ENTITY::IS_ENTITY_DEAD(target) || target == g_activePed) return;
+    if (isMissionEntitySafe(target)) return;
     ProvokedNpcState* st = findProvoked(target);
     if (!st || st->anger <= 0) {
         notify("NPC tranquilo", "Sem tensao para acalmar.", leonida::kColHonorGood, 2000, false);
@@ -751,7 +761,10 @@ static void handleDefuse(Ped target, ULONGLONG now) {
 }
 
 static void handleProvoke(Ped target, Ped me, int wanted, ULONGLONG now) {
+    if (!g_cfgProvokeEnabled) return;
     if (!ENTITY::DOES_ENTITY_EXIST(target) || ENTITY::IS_ENTITY_DEAD(target) || target == g_activePed) return;
+    // Nunca interfere com NPCs de missao/golpe da historia nem dentro de interiores/lojas
+    if (isMissionEntitySafe(target) || isPlayerInSafeInterior(me)) return;
     ProvokedNpcState* st = findProvoked(target);
     if (!st) {
         if (g_provokedNpcs.size() >= 12) g_provokedNpcs.erase(g_provokedNpcs.begin());
@@ -970,11 +983,11 @@ static void tickWorld() {
         return;
     }
 
-    // 5. Observa combate real contra NPCs do mundo (para promover quem sobreviver ou te abater)
+    // 5. Observa combate real contra NPCs do mundo (ignora NPCs de missao/golpe para nunca quebrar a historia)
     if (!playerDead && nativeExists(0x58807E9B3CC54789ull) && nativeExists(0x705FE49B8DEFB065ull)) {
         Ped nearPed{};
         if (PED::GET_CLOSEST_PED(myPos, 18.0f, TRUE, TRUE, reinterpret_cast<uint64_t>(&nearPed), FALSE, TRUE, -1, 0) &&
-            ENTITY::DOES_ENTITY_EXIST(nearPed) && nearPed != me) {
+            ENTITY::DOES_ENTITY_EXIST(nearPed) && nearPed != me && !isMissionEntitySafe(nearPed)) {
             bool damagedByMe = (ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(nearPed, me, TRUE) != FALSE);
             bool damagedMe   = (ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(me, nearPed, TRUE) != FALSE);
             if (damagedByMe || damagedMe) {
