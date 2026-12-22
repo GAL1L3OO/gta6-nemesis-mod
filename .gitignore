@@ -1,5 +1,6 @@
 # Rust / Cargo build outputs
 /target/
+**/target/
 
 # CMake / Ninja / MSVC build outputs
 /nemesis_mod/build/
@@ -25,6 +26,8 @@
 # Estado runtime salvo pelo mod
 nemesis_state.json
 nemesis_roster.txt
+nemesis_roster.dat
+nemesis_honor.dat
 
 # Arquivos temporarios de IDE / OS
 .vscode/

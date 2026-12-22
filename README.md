@@ -1,70 +1,49 @@
-# NEMESIS SYSTEM — Living Leonida (GTA VI)
+# Leonida Nemesis v1.0 (GTA VI)
 **by LucVoid**
 
-> **Versão atual:** v0.6 | **Plataforma:** GTA VI Story Mode (Offline / PC via VODKA + ViceHook)  
-> **Motor:** Núcleo nativo em Rust (`nemesis_core.dll`) + Plugin C++17 (`nemesis_mod.asi`)  
+> **Versão:** v1.0 | **Plataforma:** GTA VI Story Mode (Offline / PC via VODKA + ViceHook)  
+> **Motor:** Núcleo em Rust (`nemesis_core.dll`) + Plugin C++17 (`nemesis_mod.asi`)  
 > **Autor:** LucVoid (`GAL1L3OO`) — *Copyright (C) 2026 LucVoid. All Rights Reserved.* (veja [docs/LICENSE.txt](docs/LICENSE.txt))
 
-Um sistema **Nemesis** completo criado do zero para o **GTA VI**. Em vez de NPCs genéricos que somem depois de um tiroteio, **policiais, membros de gangues, operadores de Operações Ilegais, inimigos de missões, comerciantes e civis de Leonida passam a lembrar de você**, reagem a provocações, evoluem de patente, agem com temperamento e moral próprios em combate e voltam para acertar as contas.
+**Leonida Nemesis v1.0** é um sistema **Nemesis** orgânico, leve e minimalista para **GTA VI**. Em vez de gerar inimigos artificiais do nada ou poluir o mapa, o mod observa conflitos reais e transforma NPCs carregados pelo próprio jogo em até **5 Nemesis memoráveis** que evoluem, ganham títulos dinâmicos e voltam para acertar as contas.
 
-## Principais Recursos (v0.6 — Living Leonida)
+## Principais Recursos (v1.0)
 
-### 1. Interação, Provocar/Ameaçar (`T` / `LT+X`) & Amenizar (`Y` / `LT+A`) + Sem Mapa até Hostil
-- Ao mirar (ou focar com `LT` no controle) qualquer NPC vivo, aperte **`T`** (ou **`LT + X` — Zombar** no controle) para provocar/ameaçar (`+15%` de raiva, progressão gradual) ou **`Y`** (ou **`LT + A` — Cumprimentar** no controle) para **amenizar / acalmar** (`-25%` até ficar **De Boa** com você — funciona até para fazer um rival hostil baixar a arma se insistir!).
-- **Escalada de Raiva (`0% → 100%`):** **De Boa / Calmo → Irritado (30%)** *(vira para te encarar)* **→ Furioso (65%) → HOSTIL (100%)**, com esfriamento natural quando você para de provocar.
-- **Regra do Mapa:** NPCs provocados **não aparecem marcados no mapa** enquanto estão *Irritados* ou *Furiosos* (o nível de raiva aparece apenas no Cartão ao Mirar e em avisos discretos). Somente ao atingir **HOSTIL (100%)** o NPC saca arma, ataca, entra no dossiê Nemesis e ganha marcador no mapa.
-
-### 2. Operações Ilegais (Máximo de 3 NPCs Específicos) & Spawn Aleatório Inteligente
-- **Operações Ilegais (trio fixo de até 3 NPCs específicos):** em vez de gerar rivais infinitos, o mod mantém no máximo **3 NPCs específicos** de Operações Ilegais. Toda vez que você elimina um deles, **esse mesmo NPC sobe diretamente de nível** (`Nível 1 → 2 → 3 → 4`), ganhando mais HP, arma mais pesada, cicatrizes e escolta.
-- **Spawn Aleatório Inteligente:** substitui o spawn fixo em linha reta por busca em até **6 ângulos aleatórios** (flancos, diagonais e retaguarda, `24m–46m` em emboscadas automáticas), validados em calçadas/solo real (`GET_SAFE_COORD_FOR_PED` + `GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD`), evitando água (`IS_ENTITY_IN_WATER`) e alta velocidade (`GET_ENTITY_SPEED`), com tempo variável entre emboscadas.
-
-### 3. Cartão de Identidade ao Mirar (`Name Card on Target`)
-- Ao mirar em qualquer NPC vivo carregado no mapa, exibe um cartão discreto com **Nome, Facção, Patente, Temperamento, HP, Rancor** e o **nível de raiva** em tempo real.
-- Se o NPC já for um rival registrado, mostra seu dossiê completo e status em combate; se for um NPC novo do mapa, gera identidade consistente para aquele ped.
-
-### 4. Temperamento, Moral em Combate e Sucessão de Liderança
-- Cada rival possui temperamento persistente:
-  - **Agressivo:** ganha +40 HP extra e nunca recua.
-  - **Frio:** calculista, traz escolta mais cedo (a partir da patente 2).
-  - **Covarde:** quando a vida cai abaixo de **35%**, entra em pânico e foge (`TASK_FLEE_PED`), registra a fuga no Feed e ganha **+18 de rancor** se escapar vivo.
-  - **Leal:** ao ser derrotado, aumenta o rancor (`+6`) dos demais rivais da mesma categoria.
-- **Sucessão:** derrubar um líder nível 4 promove automaticamente o próximo rival da mesma facção para preencher o vácuo de poder.
-
-### 5. Feed de Leonida, Configurações Modulares & Multi-Idioma (`F8`)
-- **Suporte a 5 Idiomas (troca instantânea em tempo real):** **Português (BR), English (US), Español, Français e Deutsch** — alterne direto em `F8 → Configurações, Presets & Idioma` com salvamento automático.
-- **Feed de Leonida (Notícias & Dossiê):** aba dedicada no menu `F8` registrando os últimos eventos, provocações hostis, promoções, fugas, abates e sucessões.
-- **Configurações & Presets (`COMPLETO` / `LEVE`):** ative ou desative módulos individualmente (*Cartão ao Mirar, Emboscadas Automáticas, Polícia Nemesis, Operações Ilegais & Missões, Lojas & Civis, Moral em Combate*).
-- **Salvamento Assíncrono:** gravação em segundo plano (sem travadinhas durante tiroteios) + limite automático de cache.
-
-### 6. Polícia com Memória (VCPD → SWAT), Gangues, Missões, Lojas & Civis
-- **Polícia:** sobe de *Oficial VCPD → Sargento VCPD → Tenente SWAT → Capitão Tático (SWAT Blindado)* e entra automaticamente em perseguições com **2+ estrelas**.
-- **5 Gangues Territoriais de Leonida:** *Italian Mafia* (Vice Beach), *Kingfishers* (Downtown VC), *San4San* (Leonida Keys), *Polilla Negra* (Grassrivers) e *M7 Mara* (Port Gellhorn / VCIA).
-- **NPCs de Missões / História:** detecção não-destrutiva (`IS_ENTITY_A_MISSION_ENTITY`) que nunca quebra scripts de missão.
-- **Lojas, Segurança Privada e Civis da Rua:** atendentes, seguranças e civis aleatórios com promoção ao vivo de NPCs carregados no mapa.
-
-### 7. Persistência, Reset e Assinatura de Autoria
-- Estado gerenciado pelo núcleo em **Rust** (`nemesis_core.dll`) e salvo em `nemesis_state.json` + `nemesis_roster.txt`.
-- Opção **Resetar Ranking e Memória** no menu `F8` (com confirmação em 2 cliques).
-- Metadados Windows `VERSIONINFO` (`0.6.0.0`), créditos `by LucVoid`, trava de integridade FNV-1a e `SHA256SUMS.txt` nos releases.
+- **100% Orgânico (Zero `CREATE_PED`)**: nenhum inimigo é criado do nada em telhados, praias ou áreas aleatórias. Seu dossiê começa vazio e só registra NPCs reais com quem você brigou, feriu, provocou ou por quem foi derrotado.
+- **Classificação Estrita pelo Modelo Real**: VCPD/SWAT, gangues reais de Leonida (*Italian Mafia, Kingfishers, M7 Mara, Polilla Negra, San4San*) e civis de rua são reconhecidos exclusivamente pelo hash real do modelo carregado — nunca por quadrantes genéricos do mapa.
+- **Até 5 Nemesis Memoráveis com Títulos Dinâmicos**: cada rival evolui do Nível `1` ao `4` com cicatrizes, rancor, moral em combate (covardes fogem com vida `< 35%`) e títulos dinâmicos (*O Implacável*, *Carrasco*, *Cicatriz de Ferro*, *Sobrevivente*, *Sede de Vingança*, *Caçador da VCPD*, *Oportunista*).
+- **Retorno Orgânico & Otimização**:
+  - Input e HUD a 60+ FPS (`WAIT(0)`), lógica de mundo em tick desacoplado de `350ms`.
+  - Polícia Nemesis entra apenas durante perseguições reais (`2+★`) usando policiais já carregados pelo jogo.
+  - **Interior Safety**: pausa retornos dentro de interiores (`GET_INTERIOR_FROM_ENTITY`).
+  - **Disfarce de Veículo & Despawn Limpo**: dirigir dificulta reconhecimento; rivais a mais de `155m` por `10s` são liberados de forma limpa (`TASK_WANDER_STANDARD` + `SET_PED_AS_NO_LONGER_NEEDED`).
+  - **Memory Decay**: o rancor esfria gradualmente conforme o relógio do jogo avança.
+- **UI Minimalista estilo GTA VI (`leonida_ui.h`)**: toasts translúcidos discretos no canto superior esquerdo, Name Card compacto ao mirar e Dossiê enxuto no **`F11`** (sem conflito com `F8` do VODKA ou `F4` do ViceMenu).
+- **Configuração editável (`nemesis_config.ini`)**: ajuste tick, cooldown, limite de Nemesis, nível de notificação e tecla do menu, recarregando ao vivo dentro do jogo.
 
 ## Controles In-Game
 
 | Tecla / Controle | Ação |
 | :--- | :--- |
-| `F8` | Abre / fecha o menu **Nemesis System v0.6** *(sem conflito com `F4` do ViceMenu ou `F9`/`F10` do VODKA)* |
-| `T` ou `LT + X` (Controle) | Provoca / ameaça o NPC mirado ou focado (`Zombar`) — raiva gradual (`+15%`) até ficar **HOSTIL** |
-| `Y` ou `LT + A` (Controle) | Ameniza / acalma o NPC (`Cumprimentar`) — `-25%` de raiva até ficar **De Boa**, ou baixa o rancor de um rival ativo |
-| `Setas ↑ / ↓` | Navega pelas opções |
-| `Enter` | Seleciona / alterna |
-| `Backspace` | Volta / fecha |
+| `F11` | Abre / fecha o Dossiê **Leonida Nemesis v1.0** *(configurável via `menu_key_vk` no `nemesis_config.ini`)* |
+| `T` ou `LT + X` | Provoca o NPC mirado ou próximo (`+25%` de tensão até virar Nemesis em `100%`) |
+| `Y` ou `LT + A` | Acalma o NPC provocado (`-35%` de tensão) |
+| `Setas ↑ / ↓` | Navega no Dossiê |
+| `Enter` / `Backspace` | Confirma / volta ou fecha |
 | `Insert` | Hot reload do plugin sem reiniciar o jogo (ViceHook) |
 
+## Instalação Rápida (VODKA + ViceHook)
+
+1. Instale o [ViceHook](https://github.com/0x000NULL/vicehook) na pasta `mods\` do seu VODKA/LARP.
+2. Copie `nemesis_mod.asi`, `nemesis_core.dll` e `nemesis_config.ini` para a pasta `mods\`.
+3. Inicie o jogo normalmente — o dossiê começa limpo e seus Nemesis surgem organicamente conforme você joga.
+
 ## Arquitetura & Build (Windows x64)
-- **`nemesis_core/`**, **`nemesis_bridge/`**, **`nemesis_host/`** (Rust) — motor de memória, rancor, eventos e interface C-ABI (`nemesis_api.h`).
-- **`nemesis_mod/`** (C++17 + RC + CMake/Ninja) — plugin `.asi` para **ViceHook SDK** (`deps/vicehook`).
-- **`docs/`** — [guia para amigos](docs/guia_amigos_nemesis_mod.md), [LICENSE.txt](docs/LICENSE.txt) e [INSTALAR_NO_VODKA.ps1](docs/INSTALAR_NO_VODKA.ps1).
+
+- **`nemesis_core/`** (Rust) — motor de memória, rancor, eventos e interface C-ABI (`nemesis_api.h`).
+- **`nemesis_mod/`** (C++17 + CMake/Ninja) — plugin `.asi` para **ViceHook SDK** (`deps/vicehook`).
+- **`docs/`** — [RELEASE_NOTES_v1.0.md](docs/RELEASE_NOTES_v1.0.md) e [LICENSE.txt](docs/LICENSE.txt).
 
 ## Permissões e Créditos
 - **Autor:** **LucVoid** — *Copyright (C) 2026 LucVoid. All Rights Reserved.*
-- **Proibido** republicar/reenviar este mod sem autorização prévia ou alterar créditos e assinaturas do binário.
 - **Créditos de terceiros:** `0x000NULL` pelo **ViceHook SDK**.
