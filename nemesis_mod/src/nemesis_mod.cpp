@@ -1,32 +1,45 @@
-// Leonida Nemesis v1.0 - Living Leonida Modpack for GTA VI (by LucVoid)
+// Leonida Nemesis v1.1 - Organic Nemesis System for GTA VI (by LucVoid)
 // ViceHook .asi (C++17) + nemesis_core.dll (Rust C-ABI)
-// Recursos v1.0:
-// - Popups nativos estilo GTA VI (leonida_ui.h) + Codigo de Cores Living Leonida
-// - Curva suave de hostilidade (T/LT+X +10%, mira +3%/3.5s, dano +18%, esfriamento -6%/6s)
-// - Honra / Reputacao estilo RDR2 (-100..+100) + Memoria gradual por NPC
-// - Civis e Lojistas chamam a policia (1 estrela) e fogem quando voce mata demais; lojistas hostis bloqueiam compras
-// - Amizade seletiva (Policia e Lojistas): aliados marcados em azul defendem voce de agressores na rua
-// - Pool organico de NPCs carregados (GET_PED_NEARBY_PEDS) + Policia vinculada por nivel de procurado (estrelas + 1)
-// - Assinatura LucVoid + VERSIONINFO 1.0.0.0 + verificacao FNV-1a anti-hex-edit
+// Copyright (C) 2026 LucVoid. All Rights Reserved.
+
 #include "natives.h"
 #include "nemesis_api.h"
 #include "leonida_ui.h"
+#include "nemesis_models.h"
+#include "nemesis_config.h"
+#include "nemesis_core_bridge.h"
+#include "nemesis_tactics.h"
+#include "nemesis_ui_menu.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <mutex>
 #include <sstream>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace {
 
-static const char kAuthorTag[]  = "by LucVoid";
-static const char kAuthorFull[] = "Nemesis System v1.0 - by LucVoid";
+using namespace nemesis;
+
+static constexpr char kAuthorTag[]  = "by LucVoid";
+static constexpr char kAuthorFull[] = "Leonida Nemesis v1.1 - by LucVoid";
 static bool g_signatureValid = true;
+
+constexpr uint64_t fnv1a64Const(const char* s) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; s[i] != '\0'; ++i) {
+        h ^= static_cast<uint64_t>(static_cast<unsigned char>(s[i]));
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static constexpr uint64_t kExpectedTagHash  = fnv1a64Const(kAuthorTag);
+static constexpr uint64_t kExpectedFullHash = fnv1a64Const(kAuthorFull);
+static_assert(kExpectedTagHash == 0x2494C060BC6DF886ull, "LucVoid tag FNV-1a mismatch");
 
 static uint64_t fnv1a64Runtime(const char* s) {
     uint64_t h = 14695981039346656037ull;
@@ -38,213 +51,26 @@ static uint64_t fnv1a64Runtime(const char* s) {
 }
 
 static bool verifyAuthorIntegrity() {
-    return fnv1a64Runtime(kAuthorTag) == 0x2494C060BC6DF886ull &&
-           fnv1a64Runtime(kAuthorFull) == 0xB7E703F98D142243ull;
+    return fnv1a64Runtime(kAuthorTag) == kExpectedTagHash &&
+           fnv1a64Runtime(kAuthorFull) == kExpectedFullHash;
 }
 
-using FnInit          = NemesisEngine* (*)(uint64_t);
-using FnPushEventJson = char* (*)(NemesisEngine*, const char*);
-using FnNextEncounter = char* (*)(NemesisEngine*);
-using FnSave          = char* (*)(NemesisEngine*, const char*);
-using FnLoad          = char* (*)(NemesisEngine*, const char*);
-using FnFreeString    = void (*)(char*);
-using FnShutdown      = void (*)(NemesisEngine*);
-
-struct CoreApi {
-    HMODULE dll = nullptr;
-    NemesisEngine* engine = nullptr;
-    FnInit init = nullptr;
-    FnPushEventJson push_event_json = nullptr;
-    FnNextEncounter next_encounter_json = nullptr;
-    FnSave save = nullptr;
-    FnLoad load = nullptr;
-    FnFreeString free_string = nullptr;
-    FnShutdown shutdown = nullptr;
-
-    bool ready() const {
-        return dll && engine && push_event_json && next_encounter_json && save && free_string && shutdown;
-    }
-};
-
-enum RivalCategory : int {
-    CAT_POLICE     = 0,
-    CAT_GANG       = 1,
-    CAT_SHOP       = 2,
-    CAT_STREET     = 3,
-    CAT_ILLEGAL_OP = 4,
-    CAT_MISSION    = 5
-};
-
-enum GangTerritory : int {
-    TERR_VICE_BEACH    = 0, // Italian Mafia   (Leste: x >= 1000)
-    TERR_DOWNTOWN      = 1, // Kingfishers     (Centro)
-    TERR_KEYS          = 2, // San4San         (Sul: y < -2200)
-    TERR_GRASSRIVERS   = 3, // Polilla Negra   (Norte: y > 2400)
-    TERR_PORT_GELLHORN = 4  // M7 Mara         (Oeste: x < -1500)
-};
-
-enum Temperament : int {
-    TEMP_AGGRESSIVE = 0, // Nunca foge, +HP extra
-    TEMP_COLD       = 1, // Calculista, traz escolta mais cedo
-    TEMP_COWARD     = 2, // Foge com vida < 35% e guarda rancor
-    TEMP_LOYAL      = 3  // Se cair, enfurece aliados da mesma faccao
-};
-
-enum MenuView : int {
-    VIEW_MAIN     = 0,
-    VIEW_ROSTER   = 1,
-    VIEW_FEED     = 2,
-    VIEW_SETTINGS = 3
-};
-
-struct RivalProfile {
-    uint64_t id = 0;
-    int category = CAT_GANG;
-    int territory = TERR_DOWNTOWN;
-    int temperament = TEMP_AGGRESSIVE;
-    std::string name;
-    std::string faction;
-    uint64_t modelKey = 0;
-    uint32_t weaponKey = 0x63701876u;
-    int rank = 1;
-    int revenge = 25;
-    int encounters = 0;
-    int scars = 0;
-    int killsOnPlayer = 0;
-};
-
-// Armas reais do GTA VI
-static constexpr uint32_t kWeaponPistol  = 0x63701876u; // Duke 1922 Pistol
-static constexpr uint32_t kWeaponSmg     = 0x5EA6E528u; // BZI Vatra SMG
-static constexpr uint32_t kWeaponShotgun = 0x62315124u; // Kozlov KVGA-12 Shotgun
-static constexpr uint32_t kWeaponRifle   = 0x298D4E30u; // Duke 556 Assault Rifle
-
-// Policia & SWAT
-static constexpr uint64_t kModelCopMale       = 0x905A787467808668ull;
-static constexpr uint64_t kModelCopFemale     = 0xD7514B926F90F07Dull;
-static constexpr uint64_t kModelCopBike       = 0xB16CFC6294DBBBDCull;
-static constexpr uint64_t kModelDirtyCop0     = 0x38F72C4759165F35ull;
-static constexpr uint64_t kModelDirtyCop1     = 0xA818DEF90575E389ull;
-static constexpr uint64_t kModelSwatLight     = 0xF3DE794C9BFD8990ull;
-static constexpr uint64_t kModelSwatHeavy     = 0xE30935864A8FDB5Aull;
-
-// Gangues Territoriais & Operacoes Ilegais
-static constexpr uint64_t kModelMafia0        = 0x60EF4825CE79BDFEull;
-static constexpr uint64_t kModelMafia1        = 0xB8728E14ED8561C8ull;
-static constexpr uint64_t kModelMafia2        = 0x89EA2441B3E2733Eull;
-static constexpr uint64_t kModelKingfishersL  = 0x259B29E87849AFEEull;
-static constexpr uint64_t kModelKingfishers0  = 0xC6781EFA67D2DAE7ull;
-static constexpr uint64_t kModelKingfishersG  = 0x9BF5447492AEEFE2ull;
-static constexpr uint64_t kModelM7MaraL       = 0x3A9068264B217056ull;
-static constexpr uint64_t kModelM7Mara0       = 0x738D7DEA1347CCC9ull;
-static constexpr uint64_t kModelM7Mara1       = 0x704825B738D59AD6ull;
-static constexpr uint64_t kModelM7MaraG       = 0x6EE1534010E24B98ull;
-static constexpr uint64_t kModelPolillaL      = 0x7905F33CCFC2E4E3ull;
-static constexpr uint64_t kModelPolilla0      = 0xB71CA950F8EADFE5ull;
-static constexpr uint64_t kModelPolilla1      = 0x99AAB817C549B47Eull;
-static constexpr uint64_t kModelPolilla2      = 0xA7612A347C55134Dull;
-static constexpr uint64_t kModelPolillaG      = 0xE3A74C7B8720055Eull;
-static constexpr uint64_t kModelSan4SanL      = 0xAC15C475079DB8C2ull;
-static constexpr uint64_t kModelSan4San0      = 0xBC50B64D025B33B9ull;
-static constexpr uint64_t kModelSan4SanCooks  = 0x9F0F8592F1316C90ull;
-static constexpr uint64_t kModelSan4SanG      = 0xB878414F80DF5B42ull;
-static constexpr uint64_t kModelSan4SanF      = 0x339426C6C267F239ull;
-
-// Operacoes Ilegais especificas
-static constexpr uint64_t kModelKolt0         = 0xBC9FF63ECE77DB3Cull;
-static constexpr uint64_t kModelKoltG         = 0x575AB5E9B00466E4ull;
-static constexpr uint64_t kModelKoltL         = 0x28A737E2064ED4DCull;
-static constexpr uint64_t kModelGuardia0      = 0x3A978560BD62CDE3ull;
-static constexpr uint64_t kModelGuardiaG      = 0x47A40FB31D871395ull;
-static constexpr uint64_t kModelGuardiaL      = 0xAD1E45F84BBCB6C0ull;
-static constexpr uint64_t kModelCashCity      = 0x724ABB11BF7F968Full;
-static constexpr uint64_t kModelFap0          = 0xDB2B16EA614DF668ull;
-static constexpr uint64_t kModelFap1          = 0x206AF37D527CB3E0ull;
-static constexpr uint64_t kModelFap2          = 0x344FA2B9A6AEA164ull;
-static constexpr uint64_t kModelFinalChap0    = 0xF409F72CEE49EDE6ull;
-static constexpr uint64_t kModelFinalChapG    = 0x760B47539CCB62EFull;
-static constexpr uint64_t kModelFinalChapL    = 0x82CE64EDB982F29Bull;
-static constexpr uint64_t kModelCartel        = 0x052C28DD4E645BE0ull;
-static constexpr uint64_t kModelCmpCcart0     = 0xE530E201D561E896ull;
-static constexpr uint64_t kModelCmpCcartG     = 0x708B2157705DF8BCull;
-static constexpr uint64_t kModelCmpChop0      = 0x24EBDE8C8D81E063ull;
-static constexpr uint64_t kModelCmpChopG      = 0x0E84B9588F32D6CFull;
-static constexpr uint64_t kModelCmpCmush0     = 0x932B9BE7DE2F92F8ull;
-static constexpr uint64_t kModelCmpCmushG     = 0xE3A6DDD7804AD39Dull;
-static constexpr uint64_t kModelCmpDrgkpG     = 0xBEBFDB72998D5E23ull;
-static constexpr uint64_t kModelCmpEctsy0     = 0xAC60C214EDB55AB7ull;
-static constexpr uint64_t kModelCmpGrlab0     = 0x604BDCAD272422B4ull;
-static constexpr uint64_t kModelCmpIndwg0     = 0x8B26CEBE69D22564ull;
-static constexpr uint64_t kModelCmpIndwgG     = 0x0C97856545CC05F1ull;
-static constexpr uint64_t kModelCmpNarbr0     = 0x7A0C70B1A3894E98ull;
-static constexpr uint64_t kModelCmpWpnex0     = 0x68DB25F75050B20Cull;
-static constexpr uint64_t kModelCmpWpnexG     = 0x78887FE89F963AE0ull;
-static constexpr uint64_t kModelFroBarbw      = 0xE018217AD4C1AF4Full;
-static constexpr uint64_t kModelFroCigar      = 0x412877577E3D366Full;
-static constexpr uint64_t kModelFroExotc      = 0xFB846FF0C0C37648ull;
-static constexpr uint64_t kModelFroGasme      = 0x21976FDE3AD55F1Dull;
-
-// NPCs de Missoes / Historia
-static constexpr uint64_t kModelCsDirtyCop1   = 0xDFD6736EAE43BE37ull;
-static constexpr uint64_t kModelCsDirtyCop2   = 0x1BEA588ACACF75ADull;
-static constexpr uint64_t kModelCsRacer1      = 0xBA9458B2C1AD3E81ull;
-static constexpr uint64_t kModelCsRacer2      = 0x6811406FFB4ED77Eull;
-static constexpr uint64_t kModelCsS4sArt1     = 0x9745BC8892786254ull;
-static constexpr uint64_t kModelCsTomasC0     = 0x372F027E73771625ull;
-static constexpr uint64_t kModelMissionAble   = 0x65DEA5D335DBF7C4ull;
-
-// Lojas, Comercio & Seguranca Privada
-static constexpr uint64_t kModelAmmuCity      = 0x4FA07D230E619966ull;
-static constexpr uint64_t kModelAmmuRural     = 0x76B312E007E2F9A3ull;
-static constexpr uint64_t kModelGasStation    = 0x8E717F7A58C010DDull;
-static constexpr uint64_t kModelPawnShop      = 0xA6FCB79C76D2293Dull;
-static constexpr uint64_t kModelClothingShop  = 0xCF4C4762DD48829Dull;
-static constexpr uint64_t kModelJewelryShop   = 0xE634C959A2AA58D7ull;
-static constexpr uint64_t kModelBurgerShot    = 0xA88970ABD6230A33ull;
-static constexpr uint64_t kModelBankTeller    = 0xD8FDA990E6DBF97Aull;
-static constexpr uint64_t kModelBouncerHigh   = 0xF63449A8E51DB6A3ull;
-static constexpr uint64_t kModelPrivSecHigh   = 0x416BE529F9324D33ull;
-static constexpr uint64_t kModelPentSec       = 0x0CF7D6E42B585A9Full;
-
-// Civis / Rua Aleatorios
-static constexpr uint64_t kModelStreetCrimC   = 0xF469F100A0C99134ull;
-static constexpr uint64_t kModelStreetCrimR   = 0xCFEB96B30B150631ull;
-static constexpr uint64_t kModelCorporate     = 0x37E46824DE0001A9ull;
-static constexpr uint64_t kModelTourist       = 0x96826311FB061B98ull;
-static constexpr uint64_t kModelDaywear       = 0x1DAA0FB76A94FC2Cull;
-static constexpr uint64_t kModelMechanic      = 0x203B84A16BA6BC77ull;
-static constexpr uint64_t kModelBarStaff      = 0x87E77BD9C80374F1ull;
-
-static const char* kCopNames[] = {
-    "Oficial Ramirez", "Sargento Vance", "Detetive Morales",
-    "Tenente Kovacs", "Capitao Briggs", "Agente Cortez"
-};
-static const char* kGangNames[] = {
-    "Salvadore Cruz", "Victor Navarro", "Diego Mendoza",
-    "Rafael Soto", "Hector Duarte", "Bruno Castelo"
-};
-static const char* kShopNames[] = {
-    "Gerente Marcus", "Dono da Loja Ray", "Seguranca Cole",
-    "Chefe Gus", "Atendente Ortiz", "Guarda Steele"
-};
-static const char* kStreetNames[] = {
-    "Tommy da Rua", "Lukas Justiceiro", "Ricky Motoboy",
-    "Dante da Praia", "Vini Mecanico", "Mateo Vingador"
-};
-static const char* kIllegalOpNames[] = {
-    "Kolt Jr.", "Irmao Guardia", "Lil Yung PTT",
-    "Capataz do Lab", "Chefe do Desmanche", "Contrabandista Rico"
-};
-static const char* kMissionNames[] = {
-    "Tira Corrupto Vance", "Sobrevivente da Missao", "Mercenario Able",
-    "Corredor Fantasma", "Capanga da Historia", "Alvo Vingativo"
-};
+// Estado Global Organizado
+static HMODULE              g_selfModule = nullptr;
+static NemesisConfig        g_cfg{};
+static CoreBridge           g_core{};
+static std::string          g_baseDir;
+static std::string          g_statePath;
+static std::string          g_rosterPath;
+static std::string          g_honorPath;
+static std::string          g_iniPath;
 
 static std::vector<RivalProfile> g_rivals;
 static std::vector<std::string>  g_newsFeed;
-static uint64_t g_nextRivalId = 100;
+static uint64_t                  g_nextRivalId = 100;
+static constexpr int             kMaxIllegalOpRivals = 3;
 
-// Contadores crescentes de abates por faccao / categoria
+// Contadores de calor/abates por faccao e territorio
 static int g_killsPolice = 0;
 static int g_killsGangs[5] = {0, 0, 0, 0, 0};
 static int g_killsShop = 0;
@@ -252,67 +78,88 @@ static int g_killsStreet = 0;
 static int g_killsIllegalOp = 0;
 static int g_killsMission = 0;
 
-// Idiomas suportados (troca instantanea no menu F8 -> Configuracoes)
-enum LangId : int {
-    LANG_PT = 0,
-    LANG_EN = 1,
-    LANG_ES = 2,
-    LANG_FR = 3,
-    LANG_DE = 4,
-    LANG_COUNT = 5
+// Honra (-100..+100), Aliados e Lojas Bloqueadas
+static int                   g_honor = 0;
+static ULONGLONG             g_honorHudUntilMs = 0;
+static std::vector<AllyNpc>  g_allies;
+static std::vector<uint64_t> g_bannedShopModels;
+static std::vector<Ped>      g_linkedChaseCops;
+
+// Persistencia debounced na fiber principal (zero threads destacadas = zero CTD no hot-reload)
+static bool      g_saveDirty = false;
+static ULONGLONG g_saveDueMs = 0;
+
+// UI & HUD
+static leonida::NativePopupQueue    g_popups;
+static leonida::VendettaIntroBanner g_vendettaBanner;
+static ActiveOverheadBark           g_activeBark{};
+static KnockoutChoiceState          g_koChoice{};
+
+static bool                     g_menuOpen = false;
+static int                      g_menuView = VIEW_MAIN;
+static bool                     g_confirmReset = false;
+static int                      g_mainSel = 0;
+static int                      g_rosterSel = 0;
+static int                      g_detailActionSel = 0;
+static int                      g_feedScroll = 0;
+static int                      g_settingsSel = 0;
+static int                      g_sandboxSel = 0;
+static int                      g_pendingAction = -1;
+static std::vector<std::string> g_cachedRivalHistory;
+static uint64_t                 g_cachedHistoryNpcId = 0;
+
+// Controle (Xbox XInput + PlayStation DualSense via ViceHook getPadState)
+static WORD      g_prevPadButtons = 0;
+static ULONGLONG g_lastPadActionMs = 0;
+static ULONGLONG g_lastPadNavMs = 0;
+
+// Rival Ativo em Combate
+static int              g_activeRivalIdx = -1;
+static Ped              g_activePed{};
+static int              g_activeMarker = -1;
+static bool             g_activeFleeing = false;
+static int              g_activeMaxHp = 220;
+static ULONGLONG        g_activeFarSinceMs = 0;
+static ULONGLONG        g_lastOpBossScanMs = 0;
+static ULONGLONG        g_lastOpBossDefeatedMs = 0;
+static Vector3          g_lastOpBossPos{};
+static std::vector<Ped> g_escortPeds;
+
+// Monitoramento Multi-Inimigo em Combate
+struct WatchedCombatPed {
+    Ped         ped{};
+    uint64_t    modelKey = 0;
+    int         category = CAT_STREET;
+    int         territory = TERR_DOWNTOWN;
+    std::string factionHint;
+    ULONGLONG   taggedAtMs = 0;
 };
+static std::vector<WatchedCombatPed> g_watchedCombatPeds;
+static std::vector<ProvokedNpcState> g_provokedNpcs;
+static std::vector<PendingPoliceCall> g_pendingPoliceCalls;
 
-// Configuracoes Modulares + Presets (COMPLETO / LEVE) + Idioma + INI (v1.0)
-static int  g_cfgLanguage        = LANG_PT;
-static bool g_cfgPresetFull      = true;
-static bool g_cfgNameCard        = true;
-static bool g_cfgAutoAmbushes    = true;
-static bool g_cfgPoliceNemesis   = true;
-static bool g_cfgOpsAndMissions  = true;
-static bool g_cfgShopsAndStreet  = true;
-static bool g_cfgCombatMorale    = true;
+static bool      g_pendingProvoke = false;
+static bool      g_pendingDefuse  = false;
+static bool      g_playerWasDead  = false;
+static ULONGLONG g_lastAimProvokeMs = 0;
+static ULONGLONG g_lastManualProvokeMs = 0;
+static Ped       g_lastCountedKoPed{};
+static ULONGLONG g_lastCountedKoMs = 0;
 
-// Fase 1-3 (nemesis_config.ini)
-static int  g_cfgLogicTickMs      = 350;
-static int  g_cfgAmbushCooldownS  = 180;
-static int  g_cfgMemoryDecayHours = 6;
-static int  g_cfgMaxActiveNemeses = 5;
-static int  g_cfgNotifyLevel      = 1;     // 0=Silencioso, 1=Eventos Principais, 2=Completo
-static bool g_cfgLivingLegend     = true;
-static bool g_cfgInteriorSafety   = true;
-static bool g_cfgProvokeEnabled   = true;
-static int  g_cfgCallWindowMs     = 3500;
-static std::string g_iniPath;
+static ULONGLONG g_lastLogicTickMs = 0;
+static ULONGLONG g_lastWorldScanMs = 0;
+static ULONGLONG g_lastPoliceLinkScanMs = 0;
+static ULONGLONG g_lastShopBanWarnMs = 0;
+static ULONGLONG g_lastAllyAssistScanMs = 0;
+static ULONGLONG g_lastPoliceAmbushMs = 0;
+static ULONGLONG g_lastGangAmbushMs = 0;
+static ULONGLONG g_lastOpAmbushMs = 0;
+static ULONGLONG g_lastCivilAmbushMs = 0;
+static ULONGLONG g_nextAmbushJitterMs = 0;
+static int       g_lastDecayClockHours = -1;
+static ULONGLONG g_lastDecayRealMs = 0;
 
-static const char* tr(const char* pt, const char* en, const char* es, const char* fr, const char* de) {
-    switch (g_cfgLanguage) {
-        case LANG_EN: return en;
-        case LANG_ES: return es;
-        case LANG_FR: return fr;
-        case LANG_DE: return de;
-        default:      return pt;
-    }
-}
-
-static const char* languageName(int lang) {
-    switch (lang) {
-        case LANG_EN: return "English (US)";
-        case LANG_ES: return "Espanol";
-        case LANG_FR: return "Francais";
-        case LANG_DE: return "Deutsch";
-        default:      return "Portugues (BR)";
-    }
-}
-
-static HMODULE g_selfModule = nullptr;
-static CoreApi g_core{};
-static std::string g_statePath;
-static std::string g_rosterPath;
-static std::mutex g_ioMutex;
-
-static constexpr int kMaxIllegalOpRivals = 3;
-
-// PRNG leve (xorshift64) para spawn aleatorio organico
+// PRNG leve (xorshift64*)
 static uint64_t g_rngState = 0x9E3779B97F4A7C15ull;
 static uint64_t nextRand64() {
     uint64_t x = g_rngState ^ (GetTickCount64() * 0x2545F4914F6CDD1Dull);
@@ -327,187 +174,58 @@ static float randFloat(float lo, float hi) {
     return lo + static_cast<float>(u) * (hi - lo);
 }
 
-// Provocacao & Amenizacao de NPCs (sem marcador no mapa ate atingir HOSTIL = 100)
-struct ProvokedNpcState {
-    Ped ped{};
-    int anger = 0;
-    ULONGLONG lastTouchMs = 0;
-    ULONGLONG lastDecayMs = 0;
-    bool turnedHostile = false;
-    bool calmed = false;
-};
-static std::vector<ProvokedNpcState> g_provokedNpcs;
-static bool      g_pendingProvoke = false;
-static bool      g_pendingDefuse  = false;
-static ULONGLONG g_lastAimProvokeMs = 0;
-static ULONGLONG g_lastManualProvokeMs = 0;
-static Ped       g_lastCountedKoPed{};
-static ULONGLONG g_lastCountedKoMs = 0;
-static ULONGLONG g_nextAmbushJitterMs = 0;
-
-// Fase 1-3: Tick de logica desacoplado, Relogio de Esquecimento, Chamada Policial Interrompivel e Despawn Inteligente
-static ULONGLONG g_lastLogicTickMs = 0;
-static int       g_lastDecayClockHours = -1;
-static ULONGLONG g_lastDecayRealMs = 0;
-static ULONGLONG g_activeFarSinceMs = 0;
-
-struct PendingPoliceCall {
-    Ped         caller{};
-    int         category = CAT_STREET;
-    std::string facHint;
-    ULONGLONG   triggerAtMs = 0;
-};
-static std::vector<PendingPoliceCall> g_pendingPoliceCalls;
-
-// Living Leonida v1.0: Popups nativos, Honra (RDR2), Amizade Seletiva, Lojistas Hostis e Policia Vinculada
-static leonida::NativePopupQueue g_popups;
-static int       g_honor = 0; // -100 (Fora-da-Lei) .. +100 (Honrado)
-static ULONGLONG g_honorHudUntilMs = 0;
-static std::string g_honorPath;
-
-struct AllyNpc {
-    Ped       ped{};
-    uint64_t  modelKey = 0;
-    int       category = CAT_POLICE; // Somente CAT_POLICE ou CAT_SHOP
-    int       friendship = 0;        // 0..100 (>= 60 = Aliado com bolinha azul)
-    int       markerId = -1;
-    ULONGLONG lastAssistMs = 0;
-};
-static std::vector<AllyNpc>  g_allies;
-static std::vector<uint64_t> g_bannedShopModels;
-static std::vector<Ped>      g_linkedChaseCops;
-static ULONGLONG             g_lastPoliceLinkScanMs = 0;
-static ULONGLONG             g_lastShopBanWarnMs = 0;
-static ULONGLONG             g_lastAllyAssistScanMs = 0;
-
-static void pushNativePopup(const char* tag, const std::string& title, const std::string& body,
-                            uint32_t accent = leonida::kColNemesisHostile, ULONGLONG ms = 3200,
-                            bool important = true) {
-    if (g_cfgNotifyLevel <= 0) return;
-    if (g_cfgNotifyLevel == 1 && !important) return;
-    g_popups.push(tag, title, body, accent, ms);
+static const char* tr(const char* pt, const char* en, const char* es, const char* fr, const char* de) {
+    return trLang(g_cfg.language, pt, en, es, fr, de);
 }
 
-static void notifySubtle(const char* msg) {
-    if (!msg || !msg[0]) return;
-    if (g_cfgNotifyLevel <= 0) return;
-    g_popups.push("NEMESIS", msg, "", leonida::kColNemesisHostile, 3200);
-}
-#define showNotification(msg) notifySubtle(msg)
-
-static std::string trimIniStr(const std::string& s) {
-    size_t a = s.find_first_not_of(" \t\r\n");
-    if (a == std::string::npos) return "";
-    size_t b = s.find_last_not_of(" \t\r\n");
-    return s.substr(a, b - a + 1);
+static void pushToast(const char* tag, const std::string& title, const std::string& body,
+                      uint32_t accent = leonida::kColNemesisHostile, ULONGLONG ms = 3200,
+                      bool important = true) {
+    if (g_cfg.notifyLevel <= 0) return;
+    if (g_cfg.notifyLevel == 1 && !important) return;
+    g_popups.push(tag ? tag : "NEMESIS", title, body, accent, ms);
 }
 
-static int clampIntVal(int v, int lo, int hi) {
-    return (v < lo) ? lo : ((v > hi) ? hi : v);
+static void pushNews(const std::string& headline) {
+    g_newsFeed.insert(g_newsFeed.begin(), headline);
+    if (g_newsFeed.size() > 30) g_newsFeed.resize(30);
 }
 
-static void writeDefaultNemesisIni(const std::string& path) {
-    if (path.empty()) return;
-    std::lock_guard<std::mutex> lk(g_ioMutex);
-    std::ofstream f(path, std::ios::trunc);
-    if (!f) return;
-    f << "# Leonida Nemesis v1.0 - Configuracao (by LucVoid)\n";
-    f << "# Edite e use F8 -> Configuracoes -> Recarregar INI dentro do jogo.\n\n";
-    f << "[Nemesis]\n";
-    f << "logic_tick_ms=" << g_cfgLogicTickMs << "\n";
-    f << "ambush_cooldown_sec=" << g_cfgAmbushCooldownS << "\n";
-    f << "memory_decay_hours=" << g_cfgMemoryDecayHours << "\n";
-    f << "max_active_nemeses=" << g_cfgMaxActiveNemeses << "\n";
-    f << "notify_level=" << g_cfgNotifyLevel << "\n";
-    f << "living_legend=" << (g_cfgLivingLegend ? 1 : 0) << "\n";
-    f << "interior_safety=" << (g_cfgInteriorSafety ? 1 : 0) << "\n";
-    f << "provoke_enabled=" << (g_cfgProvokeEnabled ? 1 : 0) << "\n";
-    f << "call_window_ms=" << g_cfgCallWindowMs << "\n";
-    f << "name_card=" << (g_cfgNameCard ? 1 : 0) << "\n";
+static void setOverheadBark(Ped ped, const std::string& text, uint32_t accent, ULONGLONG durationMs = 3400) {
+    g_activeBark.ped = ped;
+    g_activeBark.line = text;
+    g_activeBark.accent = accent;
+    g_activeBark.expiresAtMs = GetTickCount64() + durationMs;
 }
 
-static void loadNemesisIni(bool silent) {
-    if (g_iniPath.empty()) return;
-    std::ifstream f(g_iniPath);
-    if (!f) {
-        writeDefaultNemesisIni(g_iniPath);
-        return;
+static bool isPlayerProtectedByInteriorOrMission(Ped me) {
+    if (g_cfg.interiorSafety && nativeExists(0xA89B909E4BE89767ull)) {
+        if (INTERIOR::GET_INTERIOR_FROM_ENTITY(me) != 0) return true;
     }
-    std::string line;
-    while (std::getline(f, line)) {
-        std::string t = trimIniStr(line);
-        if (t.empty() || t[0] == '#' || t[0] == ';' || t[0] == '[') continue;
-        size_t eq = t.find('=');
-        if (eq == std::string::npos) continue;
-        std::string k = trimIniStr(t.substr(0, eq));
-        std::string v = trimIniStr(t.substr(eq + 1));
-        int iv = std::atoi(v.c_str());
-        if (k == "logic_tick_ms")            g_cfgLogicTickMs = clampIntVal(iv, 100, 1500);
-        else if (k == "ambush_cooldown_sec" || k == "return_cooldown_sec")
-                                             g_cfgAmbushCooldownS = clampIntVal(iv, 45, 600);
-        else if (k == "memory_decay_hours")  g_cfgMemoryDecayHours = clampIntVal(iv, 1, 72);
-        else if (k == "max_active_nemeses" || k == "max_nemeses")
-                                             g_cfgMaxActiveNemeses = clampIntVal(iv, 3, 24);
-        else if (k == "notify_level")        g_cfgNotifyLevel = clampIntVal(iv, 0, 2);
-        else if (k == "living_legend")       g_cfgLivingLegend = (iv != 0);
-        else if (k == "interior_safety")     g_cfgInteriorSafety = (iv != 0);
-        else if (k == "provoke_enabled")     g_cfgProvokeEnabled = (iv != 0);
-        else if (k == "call_window_ms")      g_cfgCallWindowMs = clampIntVal(iv, 1500, 8000);
-        else if (k == "name_card")           g_cfgNameCard = (iv != 0);
-    }
-    if (!silent) {
-        pushNativePopup("CONFIG", "nemesis_config.ini recarregado",
-                        "Tick " + std::to_string(g_cfgLogicTickMs) + "ms | Max Nemesis: " + std::to_string(g_cfgMaxActiveNemeses),
-                        leonida::kColHonorGood, 3000, true);
-    }
-}
-
-static const char* dynamicTitleForRival(const RivalProfile& r) {
-    if (r.killsOnPlayer >= 2) {
-        return tr("O Implacavel", "The Relentless", "El Implacable", "L'Implacable", "Der Gnadenlose");
-    }
-    if (r.killsOnPlayer == 1) {
-        return tr("Carrasco", "Executioner", "Verdugo", "Bourreau", "Henker");
-    }
-    if (r.scars >= 3) {
-        return tr("Cicatriz de Ferro", "Iron-Scarred", "Cicatriz de Hierro", "Balafre de Fer", "Eisennarbe");
-    }
-    if (r.scars >= 1 && r.rank >= 3) {
-        return tr("Sobrevivente", "The Survivor", "El Superviviente", "Le Survivant", "Der Ueberlebende");
-    }
-    if (r.revenge >= 85) {
-        return tr("Sede de Vinganca", "Bloodsworn", "Sed de Venganza", "Assoiffe de Vengeance", "Blutgeschworen");
-    }
-    if (r.category == CAT_POLICE && r.rank >= 3) {
-        return tr("Cacador da VCPD", "VCPD Hunter", "Cazador VCPD", "Chasseur VCPD", "VCPD-Jaeger");
-    }
-    if (r.category == CAT_ILLEGAL_OP) {
-        return tr("Chefe do Submundo", "Underworld Boss", "Jefe del Submundo", "Chef du Milieu", "Unterweltboss");
-    }
-    if (r.temperament == TEMP_COWARD) {
-        return tr("Oportunista", "Opportunist", "Oportunista", "Opportuniste", "Opportunist");
-    }
-    return tr("Rival de Leonida", "Leonida Rival", "Rival de Leonida", "Rival de Leonida", "Leonida-Rivale");
-}
-
-static bool isPlayerInSafeInterior(Ped me) {
-    if (!g_cfgInteriorSafety) return false;
-    if (nativeExists(0xA89B909E4BE89767ull)) {
-        return INTERIOR::GET_INTERIOR_FROM_ENTITY(me) != 0;
+    if (g_cfg.missionProtection && leonida::isStoryMissionActive()) {
+        return true;
     }
     return false;
 }
 
-static bool isPlayerInAnyVehicle(Ped me) {
-    if (nativeExists(0xE2DA35F466854298ull)) {
-        return PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE) != FALSE;
-    }
-    return false;
+static uint64_t getEntityModel64(Entity e) {
+    if (!e.valid() || !ENTITY::DOES_ENTITY_EXIST(e)) return 0;
+    return vh::invoke<uint64_t>(0x6DEF2C9A2589560Cull, e);
 }
 
-static void saveHonorFile() {
+static std::string getModuleDir(HMODULE mod) {
+    char buf[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameA(mod, buf, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return ".";
+    std::string s(buf, len);
+    size_t pos = s.find_last_of("\\/");
+    return (pos == std::string::npos) ? "." : s.substr(0, pos);
+}
+
+// ---- Persistencia Segura (Sem Threads Destacadas) -------------------------
+
+static void writeHonorDisk() {
     if (g_honorPath.empty()) return;
-    std::lock_guard<std::mutex> lk(g_ioMutex);
     std::ofstream f(g_honorPath, std::ios::trunc);
     if (!f) return;
     f << "honor=" << g_honor << "\n";
@@ -516,16 +234,15 @@ static void saveHonorFile() {
     }
 }
 
-static void loadHonorFile() {
+static void loadHonorDisk() {
     if (g_honorPath.empty()) return;
     std::ifstream f(g_honorPath);
     if (!f) return;
+    g_bannedShopModels.clear();
     std::string line;
     while (std::getline(f, line)) {
         if (line.rfind("honor=", 0) == 0) {
-            g_honor = std::atoi(line.c_str() + 6);
-            if (g_honor < -100) g_honor = -100;
-            if (g_honor > 100) g_honor = 100;
+            g_honor = clampInt(std::atoi(line.c_str() + 6), -100, 100);
         } else if (line.rfind("banned_shop=", 0) == 0) {
             uint64_t mk = std::strtoull(line.c_str() + 12, nullptr, 10);
             if (mk != 0) g_bannedShopModels.push_back(mk);
@@ -533,343 +250,310 @@ static void loadHonorFile() {
     }
 }
 
-static void adjustHonor(int delta, const char* reasonPt) {
-    int prev = g_honor;
-    g_honor += delta;
-    if (g_honor < -100) g_honor = -100;
-    if (g_honor > 100) g_honor = 100;
-    g_honorHudUntilMs = GetTickCount64() + 5500;
-    if (g_honor != prev) {
-        saveHonorFile();
-        if (reasonPt && reasonPt[0] != '\0') {
-            char b[128];
-            std::snprintf(b, sizeof(b), "%s (Honra: %+d)", reasonPt, g_honor);
-            pushNativePopup("HONRA", delta >= 0 ? "Reputacao Positiva" : "Reputacao Negativa", b,
-                            delta >= 0 ? leonida::kColHonorGood : leonida::kColHonorBad, 3600);
+static void writeRosterDisk() {
+    if (g_rosterPath.empty()) return;
+    std::ostringstream out;
+    out << "CFG|" << (g_cfg.presetFull ? 1 : 0) << "|" << (g_cfg.nameCard ? 1 : 0) << "|"
+        << (g_cfg.autoAmbushes ? 1 : 0) << "|" << (g_cfg.policeNemesis ? 1 : 0) << "|"
+        << (g_cfg.opsAndMissions ? 1 : 0) << "|" << (g_cfg.shopsAndStreet ? 1 : 0) << "|"
+        << (g_cfg.combatMorale ? 1 : 0) << "|" << g_cfg.language << "|"
+        << (g_cfg.provokeEnabled ? 1 : 0) << "|" << (g_cfg.worldPrompts3d ? 1 : 0) << "\n";
+    out << "COUNTERS|" << g_killsPolice << "|"
+        << g_killsGangs[0] << "|" << g_killsGangs[1] << "|" << g_killsGangs[2] << "|"
+        << g_killsGangs[3] << "|" << g_killsGangs[4] << "|"
+        << g_killsShop << "|" << g_killsStreet << "|"
+        << g_killsIllegalOp << "|" << g_killsMission << "\n";
+    for (const auto& r : g_rivals) {
+        out << "RIVAL|" << r.id << "|" << r.category << "|" << r.territory << "|"
+            << r.name << "|" << r.faction << "|"
+            << r.modelKey << "|" << r.weaponKey << "|"
+            << r.rank << "|" << r.revenge << "|"
+            << r.encounters << "|" << r.scars << "|" << r.killsOnPlayer << "|"
+            << r.temperament << "|" << r.lastCause << "|"
+            << r.traitFlags << "|" << r.status << "\n";
+    }
+    for (const auto& n : g_newsFeed) {
+        out << "NEWS|" << n << "\n";
+    }
+    std::ofstream f(g_rosterPath, std::ios::trunc);
+    if (f) f << out.str();
+}
+
+static void flushAllSavesNow() {
+    g_saveDirty = false;
+    writeRosterDisk();
+    writeHonorDisk();
+    g_core.saveState(g_statePath);
+}
+
+static void requestSave(bool immediate = false) {
+    if (immediate) {
+        flushAllSavesNow();
+        return;
+    }
+    g_saveDirty = true;
+    g_saveDueMs = GetTickCount64() + 1200;
+}
+
+static void tickDebouncedSave(ULONGLONG now) {
+    if (g_saveDirty && now >= g_saveDueMs) {
+        flushAllSavesNow();
+    }
+}
+
+static void enforceIllegalOpCap() {
+    std::vector<int> opIdxs;
+    for (int i = 0; i < static_cast<int>(g_rivals.size()); ++i) {
+        if (g_rivals[i].category == CAT_ILLEGAL_OP && g_rivals[i].status != STATUS_DEAD) {
+            opIdxs.push_back(i);
         }
     }
-}
-
-static bool isShopBannedModel(uint64_t mk) {
-    for (uint64_t m : g_bannedShopModels) {
-        if (m == mk) return true;
-    }
-    return false;
-}
-
-static void banShopModel(uint64_t mk) {
-    if (mk == 0 || isShopBannedModel(mk)) return;
-    if (g_bannedShopModels.size() >= 24) g_bannedShopModels.erase(g_bannedShopModels.begin());
-    g_bannedShopModels.push_back(mk);
-    saveHonorFile();
-}
-
-static AllyNpc* findAllyByPed(Ped p) {
-    for (auto& a : g_allies) {
-        if (a.ped == p) return &a;
-    }
-    return nullptr;
-}
-
-static void clearAllAllies() {
-    for (auto& a : g_allies) {
-        if (a.markerId >= 0) mapMarkerRemove(a.markerId);
-    }
-    g_allies.clear();
-}
-
-// Suporte nativo a controle (XInput dinamico): LT+X (Zombar/Ameacar) e LT+A (Cumprimentar/Amenizar)
-struct NemXInputGamepad {
-    WORD  wButtons;
-    BYTE  bLeftTrigger;
-    BYTE  bRightTrigger;
-    SHORT sThumbLX;
-    SHORT sThumbLY;
-    SHORT sThumbRX;
-    SHORT sThumbRY;
-};
-struct NemXInputState {
-    DWORD dwPacketNumber;
-    NemXInputGamepad Gamepad;
-};
-using FnXInputGetState = DWORD (WINAPI *)(DWORD, NemXInputState*);
-
-static HMODULE          g_xinputDll = nullptr;
-static FnXInputGetState g_xinputGetState = nullptr;
-static bool             g_xinputInitTried = false;
-static WORD             g_prevPadButtons[4] = {};
-static ULONGLONG        g_lastPadActionMs = 0;
-
-static constexpr WORD kPadBtnA = 0x1000; // XINPUT_GAMEPAD_A (Cumprimentar / Amenizar)
-static constexpr WORD kPadBtnX = 0x4000; // XINPUT_GAMEPAD_X (Zombar / Provocar-Ameacar)
-static constexpr BYTE kPadTriggerThreshold = 60;
-
-static void pollGamepadInteractions(ULONGLONG now) {
-    if (!g_xinputInitTried) {
-        g_xinputInitTried = true;
-        static const char* kXInputDlls[] = { "xinput1_4.dll", "xinput9_1_0.dll", "xinput1_3.dll" };
-        for (const char* name : kXInputDlls) {
-            g_xinputDll = LoadLibraryA(name);
-            if (g_xinputDll) {
-                g_xinputGetState = reinterpret_cast<FnXInputGetState>(GetProcAddress(g_xinputDll, "XInputGetState"));
-                if (g_xinputGetState) break;
-                FreeLibrary(g_xinputDll);
-                g_xinputDll = nullptr;
+    while (static_cast<int>(opIdxs.size()) > kMaxIllegalOpRivals) {
+        int worstPos = 0;
+        for (int k = 1; k < static_cast<int>(opIdxs.size()); ++k) {
+            const auto& a = g_rivals[opIdxs[k]];
+            const auto& b = g_rivals[opIdxs[worstPos]];
+            if ((a.rank * 20 + a.revenge) < (b.rank * 20 + b.revenge)) worstPos = k;
+        }
+        g_rivals.erase(g_rivals.begin() + opIdxs[worstPos]);
+        opIdxs.clear();
+        for (int i = 0; i < static_cast<int>(g_rivals.size()); ++i) {
+            if (g_rivals[i].category == CAT_ILLEGAL_OP && g_rivals[i].status != STATUS_DEAD) {
+                opIdxs.push_back(i);
             }
         }
     }
-    if (!g_xinputGetState) return;
+}
 
-    for (DWORD u = 0; u < 4; ++u) {
-        NemXInputState st{};
-        if (g_xinputGetState(u, &st) == 0) {
-            WORD cur = st.Gamepad.wButtons;
-            WORD prev = g_prevPadButtons[u];
-            g_prevPadButtons[u] = cur;
-            WORD justPressed = static_cast<WORD>(cur & ~prev);
-            if (st.Gamepad.bLeftTrigger >= kPadTriggerThreshold && (now - g_lastPadActionMs >= 350)) {
-                if (justPressed & kPadBtnX) {
-                    g_pendingProvoke = true;
-                    g_lastPadActionMs = now;
-                } else if (justPressed & kPadBtnA) {
-                    g_pendingDefuse = true;
-                    g_lastPadActionMs = now;
+static void initCleanRosterState() {
+    g_rivals.clear();
+    g_newsFeed.clear();
+    g_nextRivalId = 100;
+    g_killsPolice = 0;
+    for (int i = 0; i < 5; ++i) g_killsGangs[i] = 0;
+    g_killsShop = 0;
+    g_killsStreet = 0;
+    g_killsIllegalOp = 0;
+    g_killsMission = 0;
+
+    pushNews(tr(
+        "[LEONIDA] Sistema Nemesis v1.1 ativo — dossie organico iniciado.",
+        "[LEONIDA] Nemesis System v1.1 active — organic dossier started.",
+        "[LEONIDA] Sistema Nemesis v1.1 activo — dossier organico iniciado.",
+        "[LEONIDA] Systeme Nemesis v1.1 actif — dossier organique lance.",
+        "[LEONIDA] Nemesis-System v1.1 aktiv — organisches Dossier gestartet."
+    ));
+}
+
+static void populateDemoRivals() {
+    g_rivals.clear();
+    struct DemoSeed {
+        uint64_t id; int cat; int terr; int temp;
+        const char* name; const char* fac; uint64_t model; uint32_t weap; int rank; int rev;
+    };
+    static const DemoSeed kDemo[5] = {
+        {101, CAT_GANG,       TERR_VICE_BEACH,    TEMP_COLD,       "Salvadore Cruz",  "Italian Mafia",    kModelMafia0,       kWeaponSmg,     2, 45},
+        {102, CAT_GANG,       TERR_DOWNTOWN,      TEMP_AGGRESSIVE, "Victor Navarro",  "Kingfishers",      kModelKingfishersL, kWeaponShotgun, 2, 40},
+        {103, CAT_GANG,       TERR_PORT_GELLHORN, TEMP_LOYAL,      "Diego Mendoza",   "M7 Mara",          kModelM7MaraL,      kWeaponRifle,   3, 50},
+        {104, CAT_ILLEGAL_OP, TERR_KEYS,          TEMP_COLD,       "Irmao Guardia",   "Irmaos Guardia",   kModelGuardiaL,     kWeaponSmg,     2, 35},
+        {105, CAT_POLICE,     TERR_DOWNTOWN,      TEMP_AGGRESSIVE, "Sargento Vance",  "VCPD Tatica",      kModelCopFemale,    kWeaponShotgun, 2, 40}
+    };
+    int limit = clampInt(g_cfg.maxActiveNemeses, 3, 5);
+    for (int i = 0; i < limit; ++i) {
+        RivalProfile r{};
+        r.id          = kDemo[i].id;
+        r.category    = kDemo[i].cat;
+        r.territory   = kDemo[i].terr;
+        r.temperament = kDemo[i].temp;
+        r.name        = kDemo[i].name;
+        r.faction     = kDemo[i].fac;
+        r.modelKey    = kDemo[i].model;
+        r.weaponKey   = kDemo[i].weap;
+        r.rank        = kDemo[i].rank;
+        r.revenge     = kDemo[i].rev;
+        g_rivals.push_back(r);
+        g_core.syncRival(r, rankLabelLang(g_cfg.language, r.category, r.rank));
+    }
+    g_nextRivalId = 200;
+    pushNews(tr("[SANDBOX] Elenco demonstrativo carregado no dossie.",
+                "[SANDBOX] Demo rival roster loaded into dossier.",
+                "[SANDBOX] Elenco demostrativo cargado en el dossier.",
+                "[SANDBOX] Rivaux de demonstration charges.",
+                "[SANDBOX] Demo-Rivalen ins Dossier geladen."));
+    requestSave(true);
+}
+
+static bool loadRosterDisk() {
+    if (g_rosterPath.empty()) return false;
+    std::ifstream in(g_rosterPath);
+    if (!in) return false;
+
+    std::vector<RivalProfile> loaded;
+    std::vector<std::string> loadedNews;
+    std::string line;
+    uint64_t maxId = 99;
+    bool hadAnyContent = false;
+
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        hadAnyContent = true;
+        if (line.rfind("NEWS|", 0) == 0) {
+            loadedNews.push_back(line.substr(5));
+            continue;
+        }
+        std::vector<std::string> p;
+        std::stringstream ss(line);
+        std::string item;
+        while (std::getline(ss, item, '|')) p.push_back(item);
+        if (p.empty()) continue;
+        try {
+            if (p[0] == "CFG" && p.size() >= 8) {
+                g_cfg.presetFull     = (std::stoi(p[1]) != 0);
+                g_cfg.nameCard       = (std::stoi(p[2]) != 0);
+                g_cfg.autoAmbushes   = (std::stoi(p[3]) != 0);
+                g_cfg.policeNemesis  = (std::stoi(p[4]) != 0);
+                g_cfg.opsAndMissions = (std::stoi(p[5]) != 0);
+                g_cfg.shopsAndStreet = (std::stoi(p[6]) != 0);
+                g_cfg.combatMorale   = (std::stoi(p[7]) != 0);
+                if (p.size() >= 9) {
+                    int lang = std::stoi(p[8]);
+                    if (lang >= 0 && lang < LANG_COUNT) g_cfg.language = lang;
                 }
+                if (p.size() >= 10) g_cfg.provokeEnabled = (std::stoi(p[9]) != 0);
+                if (p.size() >= 11) g_cfg.worldPrompts3d = (std::stoi(p[10]) != 0);
+            } else if (p[0] == "COUNTERS" && p.size() >= 9) {
+                g_killsPolice = std::stoi(p[1]);
+                for (int i = 0; i < 5; ++i) g_killsGangs[i] = std::stoi(p[2 + i]);
+                g_killsShop = std::stoi(p[7]);
+                g_killsStreet = std::stoi(p[8]);
+                if (p.size() >= 11) {
+                    g_killsIllegalOp = std::stoi(p[9]);
+                    g_killsMission   = std::stoi(p[10]);
+                }
+            } else if (p[0] == "RIVAL" && p.size() >= 13) {
+                RivalProfile r{};
+                r.id            = std::stoull(p[1]);
+                r.category      = std::stoi(p[2]);
+                r.territory     = std::stoi(p[3]);
+                r.name          = p[4];
+                r.faction       = p[5];
+                r.modelKey      = std::stoull(p[6]);
+                r.weaponKey     = static_cast<uint32_t>(std::stoul(p[7]));
+                r.rank          = clampInt(std::stoi(p[8]), 1, 4);
+                r.revenge       = clampInt(std::stoi(p[9]), 0, 100);
+                r.encounters    = std::stoi(p[10]);
+                r.scars         = std::stoi(p[11]);
+                r.killsOnPlayer = std::stoi(p[12]);
+                r.temperament   = (p.size() >= 14) ? std::stoi(p[13]) : static_cast<int>(r.id % 4);
+                r.lastCause     = (p.size() >= 15) ? std::stoi(p[14]) : CAUSE_NONE;
+                r.traitFlags    = (p.size() >= 16) ? static_cast<uint32_t>(std::stoul(p[15])) : TRAIT_NONE;
+                r.status        = (p.size() >= 17) ? std::stoi(p[16]) : STATUS_ACTIVE;
+                if (r.id > maxId) maxId = r.id;
+                loaded.push_back(r);
             }
-        } else {
-            g_prevPadButtons[u] = 0;
+        } catch (...) {
         }
     }
-}
 
-static const char* angerStageLabel(int anger, bool calmed = false) {
-    if (calmed && anger <= 0) return tr("De Boa",   "Chill",    "Tranquilo", "Detendu", "Entspannt");
-    if (anger >= 100)         return tr("HOSTIL",   "HOSTILE",  "HOSTIL",    "HOSTILE", "FEINDLICH");
-    if (anger >= 65)          return tr("Furioso",  "Furious",  "Furioso",   "Furieux", "Wuetend");
-    if (anger >= 30)          return tr("Irritado", "Annoyed",  "Molesto",   "Agace",   "Genervt");
-    return                           tr("Calmo",    "Calm",     "Calmado",   "Calme",   "Ruhig");
-}
-
-// UI state (F8)
-static bool g_menuOpen = false;
-static int  g_menuView = VIEW_MAIN;
-static bool g_confirmReset = false;
-static int  g_selected = 0;
-static int  g_settingsSel = 0;
-static int  g_pendingAction = -1;
-
-// Active rival + escorts + morale state
-static int              g_activeRivalIdx = -1;
-static Ped              g_activePed{};
-static int              g_activeMarker = -1;
-static bool             g_activeFleeing = false;
-static int              g_activeMaxHp = 200;
-static std::vector<Ped> g_escortPeds;
-
-// World NPC tracking
-static bool        g_playerWasDead = false;
-static Ped         g_watchedWorldPed{};
-static uint64_t    g_watchedModelKey = 0;
-static int         g_watchedCategory = CAT_STREET;
-static int         g_watchedTerritory = TERR_DOWNTOWN;
-static std::string g_watchedFactionHint;
-static ULONGLONG   g_lastWorldScanMs = 0;
-static ULONGLONG   g_lastPoliceAmbushMs = 0;
-static ULONGLONG   g_lastGangAmbushMs = 0;
-static ULONGLONG   g_lastOpAmbushMs = 0;
-static ULONGLONG   g_lastCivilAmbushMs = 0;
-
-static const char* territoryName(int terr) {
-    switch (terr) {
-        case TERR_VICE_BEACH:    return "Vice Beach";
-        case TERR_DOWNTOWN:      return "Downtown VC";
-        case TERR_KEYS:          return "Leonida Keys";
-        case TERR_GRASSRIVERS:   return "Grassrivers";
-        case TERR_PORT_GELLHORN: return "Port Gellhorn";
-        default:                 return "Leonida";
-    }
-}
-
-static const char* territoryGangName(int terr) {
-    switch (terr) {
-        case TERR_VICE_BEACH:    return "Italian Mafia";
-        case TERR_DOWNTOWN:      return "Kingfishers";
-        case TERR_KEYS:          return "San4San";
-        case TERR_GRASSRIVERS:   return "Polilla Negra";
-        case TERR_PORT_GELLHORN: return "M7 Mara";
-        default:                 return "Gangue Local";
-    }
-}
-
-static uint64_t territoryBaseModel(int terr) {
-    switch (terr) {
-        case TERR_VICE_BEACH:    return kModelMafia0;
-        case TERR_DOWNTOWN:      return kModelKingfishersL;
-        case TERR_KEYS:          return kModelSan4SanL;
-        case TERR_GRASSRIVERS:   return kModelPolillaL;
-        case TERR_PORT_GELLHORN: return kModelM7MaraL;
-        default:                 return kModelGuardiaL;
-    }
-}
-
-static int detectTerritoryFromCoords(const Vector3& pos) {
-    if (pos.y < -2200.0f) return TERR_KEYS;
-    if (pos.x >= 1000.0f) return TERR_VICE_BEACH;
-    if (pos.y > 2400.0f && pos.x >= -3000.0f) return TERR_GRASSRIVERS;
-    if (pos.x < -1500.0f) return TERR_PORT_GELLHORN;
-    return TERR_DOWNTOWN;
-}
-
-static const char* categoryLabel(int cat) {
-    switch (cat) {
-        case CAT_POLICE:     return tr("POLICIA",   "POLICE",     "POLICIA",   "POLICE",      "POLIZEI");
-        case CAT_GANG:       return tr("GANGUE",    "GANG",       "BANDA",     "GANG",        "GANG");
-        case CAT_SHOP:       return tr("LOJAS/SEG", "SHOPS/SEC",  "TIENDAS",   "MAGASINS",    "LADEN/SEC");
-        case CAT_STREET:     return tr("RUA/CIVIL", "STREET",     "CALLE",     "RUE",         "STRASSE");
-        case CAT_ILLEGAL_OP: return tr("OP.ILEGAL", "ILLEGAL OP", "OP.ILEGAL", "OP.ILLEGALE", "ILLEGAL OP");
-        case CAT_MISSION:    return tr("MISSAO",    "MISSION",    "MISION",    "MISSION",     "MISSION");
-        default:             return tr("RIVAL",     "RIVAL",      "RIVAL",     "RIVAL",       "RIVALE");
-    }
-}
-
-static const char* temperamentLabel(int t) {
-    switch (t) {
-        case TEMP_AGGRESSIVE: return tr("Agressivo", "Aggressive", "Agresivo", "Agressif", "Aggressiv");
-        case TEMP_COLD:       return tr("Frio",      "Cold",       "Frio",     "Froid",    "Kalt");
-        case TEMP_COWARD:     return tr("Covarde",   "Cowardly",   "Cobarde",  "Lache",    "Feige");
-        case TEMP_LOYAL:      return tr("Leal",      "Loyal",      "Leal",     "Loyal",    "Loyal");
-        default:              return tr("Agressivo", "Aggressive", "Agresivo", "Agressif", "Aggressiv");
-    }
-}
-
-static const char* rankLabel(int cat, int rank) {
-    if (cat == CAT_POLICE) {
-        switch (rank) {
-            case 1: return tr("Oficial VCPD",   "VCPD Officer",     "Oficial VCPD",   "Officier VCPD",      "VCPD-Beamter");
-            case 2: return tr("Sargento VCPD",  "VCPD Sergeant",    "Sargento VCPD",  "Sergent VCPD",       "VCPD-Sergeant");
-            case 3: return tr("Tenente SWAT",   "SWAT Lieutenant",  "Teniente SWAT",  "Lieutenant SWAT",    "SWAT-Leutnant");
-            default: return tr("Capitao Tatico", "Tactical Captain", "Capitan Tactico", "Capitaine Tactique", "Taktik-Kapitaen");
+    if (hadAnyContent) {
+        g_rivals = std::move(loaded);
+        g_nextRivalId = maxId + 1;
+        enforceIllegalOpCap();
+        if (!loadedNews.empty()) {
+            g_newsFeed = std::move(loadedNews);
+            if (g_newsFeed.size() > 30) g_newsFeed.resize(30);
         }
     }
-    if (cat == CAT_SHOP) {
-        switch (rank) {
-            case 1: return tr("Atendente Armado",   "Armed Clerk",      "Dependiente Armado", "Vendeur Arme",     "Bewaffneter Verkaeufer");
-            case 2: return tr("Gerente de Loja",    "Store Manager",    "Gerente de Tienda",  "Gerant de Magasin","Filialleiter");
-            case 3: return tr("Seguranca Privada",  "Private Security", "Seguridad Privada",  "Securite Privee",  "Privatsicherheit");
-            default: return tr("Chefe da Seguranca", "Security Chief",   "Jefe de Seguridad",  "Chef de Securite", "Sicherheitschef");
+    return hadAnyContent;
+}
+
+static bool loadNemesisCoreAndFiles() {
+    HMODULE vhMod = GetModuleHandleA("ViceHook.dll");
+    std::string vhDir  = vhMod ? getModuleDir(vhMod) : std::string();
+    std::string modDir = getModuleDir(g_selfModule);
+    std::string exeDir = getModuleDir(nullptr);
+    std::string candidates[5] = { vhDir, modDir, exeDir + "\\mods", exeDir, ".\\mods" };
+
+    g_baseDir = !vhDir.empty() ? vhDir : modDir;
+    for (const auto& c : candidates) {
+        if (c.empty()) continue;
+        std::string testDll = c + "\\nemesis_core.dll";
+        if (GetFileAttributesA(testDll.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            g_baseDir = c;
+            break;
         }
     }
-    if (cat == CAT_STREET) {
-        switch (rank) {
-            case 1: return tr("Civil Furioso",         "Furious Civilian", "Civil Furioso",      "Civil Furieux",    "Wuetender Zivilist");
-            case 2: return tr("Justiceiro de Rua",     "Street Vigilante", "Justiciero Callejero","Justicier de Rue", "Strassenraecher");
-            case 3: return tr("Cacador de Recompensa", "Bounty Hunter",    "Cazarrecompensas",   "Chasseur de Primes","Kopfgeldjaeger");
-            default: return tr("Vingador da Cidade",   "City Avenger",     "Vengador Urbano",    "Vengeur Urbain",   "Stadtraecher");
+
+    std::string dllPath = g_baseDir + "\\nemesis_core.dll";
+    g_statePath  = g_baseDir + "\\nemesis_state.json";
+    g_rosterPath = g_baseDir + "\\nemesis_roster.txt";
+    g_honorPath  = g_baseDir + "\\nemesis_honor.dat";
+    g_iniPath    = g_baseDir + "\\nemesis_config.ini";
+
+    // 1. Carrega INI primeiro (para respeitar organic_empty_start, menu_key_vk, max_active_nemeses)
+    loadNemesisIniFile(g_iniPath, g_cfg);
+
+    // 2. Carrega estado salvo (ou inicia limpo / demo conforme organic_empty_start)
+    initCleanRosterState();
+    bool hadSavedRoster = loadRosterDisk();
+    loadHonorDisk();
+    // Re-aplica INI por cima de toggles de INI (menu_key_vk, provoke_enabled, name_card, world_prompts_3d)
+    loadNemesisIniFile(g_iniPath, g_cfg);
+
+    // 3. Conecta nemesis_core.dll (Rust)
+    g_core.dll = LoadLibraryA(dllPath.c_str());
+    if (!g_core.dll) g_core.dll = LoadLibraryA("nemesis_core.dll");
+    if (!g_core.dll) {
+        logLine(("[NemesisMod] ERRO: nao foi possivel carregar nemesis_core.dll em " + dllPath).c_str());
+        return false;
+    }
+
+    g_core.init                = reinterpret_cast<FnInit>(GetProcAddress(g_core.dll, "nemesis_init"));
+    g_core.push_event_json     = reinterpret_cast<FnPushEventJson>(GetProcAddress(g_core.dll, "nemesis_push_event_json"));
+    g_core.register_npc        = reinterpret_cast<FnRegisterNpc>(GetProcAddress(g_core.dll, "nemesis_register_npc"));
+    g_core.get_npc_json        = reinterpret_cast<FnGetNpcJson>(GetProcAddress(g_core.dll, "nemesis_get_npc_json"));
+    g_core.decay               = reinterpret_cast<FnDecay>(GetProcAddress(g_core.dll, "nemesis_decay"));
+    g_core.next_encounter_json = reinterpret_cast<FnNextEncounter>(GetProcAddress(g_core.dll, "nemesis_next_encounter_json"));
+    g_core.save                = reinterpret_cast<FnSave>(GetProcAddress(g_core.dll, "nemesis_save"));
+    g_core.load                = reinterpret_cast<FnLoad>(GetProcAddress(g_core.dll, "nemesis_load"));
+    g_core.free_string         = reinterpret_cast<FnFreeString>(GetProcAddress(g_core.dll, "nemesis_free_string"));
+    g_core.shutdown            = reinterpret_cast<FnShutdown>(GetProcAddress(g_core.dll, "nemesis_shutdown"));
+
+    if (!g_core.init || !g_core.push_event_json || !g_core.next_encounter_json ||
+        !g_core.save || !g_core.free_string || !g_core.shutdown) {
+        logLine("[NemesisMod] ERRO: exports C-ABI essenciais ausentes em nemesis_core.dll");
+        return false;
+    }
+
+    g_core.engine = g_core.init(20261223ull);
+    if (!g_core.engine) {
+        logLine("[NemesisMod] ERRO: nemesis_init retornou null");
+        return false;
+    }
+
+    if (g_core.load && GetFileAttributesA(g_statePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        char* res = g_core.load(g_core.engine, g_statePath.c_str());
+        if (res) {
+            logLine(("[NemesisMod] Core carregado: " + std::string(res)).c_str());
+            g_core.free_string(res);
         }
     }
-    if (cat == CAT_ILLEGAL_OP) {
-        switch (rank) {
-            case 1: return tr("Vigia de Operacao", "Op Lookout",     "Vigia de Operacion", "Guetteur d'Op",    "Op-Aufpasser");
-            case 2: return tr("Operador Ilegal",   "Illegal Operator","Operador Ilegal",    "Operateur Illegal","Illegaler Operator");
-            case 3: return tr("Chefe de Operacao", "Op Boss",        "Jefe de Operacion",  "Chef d'Operation", "Op-Boss");
-            default: return tr("Barao do Crime",   "Crime Baron",    "Baron del Crimen",   "Baron du Crime",   "Verbrecherbaron");
+
+    if (!hadSavedRoster && !g_cfg.organicEmptyStart) {
+        populateDemoRivals();
+    } else {
+        for (const auto& r : g_rivals) {
+            g_core.syncRival(r, rankLabelLang(g_cfg.language, r.category, r.rank));
         }
     }
-    if (cat == CAT_MISSION) {
-        switch (rank) {
-            case 1: return tr("Alvo de Missao",         "Mission Target",   "Objetivo de Mision",      "Cible de Mission",     "Missionsziel");
-            case 2: return tr("Sobrevivente de Missao", "Mission Survivor", "Superviviente de Mision", "Survivant de Mission", "Missionsueberlebender");
-            case 3: return tr("Rival de Historia",      "Story Rival",      "Rival de Historia",       "Rival d'Histoire",     "Story-Rivale");
-            default: return tr("Arquivilao",            "Archvillain",      "Archivillano",            "Super-Vilain",         "Erzschurke");
-        }
-    }
-    switch (rank) {
-        case 1: return tr("Capanga",        "Enforcer",     "Maton",         "Homme de Main", "Schlaeger");
-        case 2: return tr("Tenente",        "Lieutenant",   "Teniente",      "Lieutenant",    "Leutnant");
-        case 3: return tr("Capitao",        "Captain",      "Capitan",       "Capitaine",     "Kapitaen");
-        default: return tr("Chefao Nemesis", "Nemesis Boss", "Jefe Nemesis",  "Boss Nemesis",  "Nemesis-Boss");
-    }
+
+    logLine(("[NemesisMod] v1.1 conectado ao nemesis_core.dll em " + g_baseDir).c_str());
+    return true;
 }
 
-static uint32_t weaponForRank(int cat, int rank) {
-    if (cat == CAT_STREET) {
-        if (rank >= 4) return kWeaponShotgun;
-        if (rank >= 2) return kWeaponSmg;
-        return kWeaponPistol;
-    }
-    if (rank >= 4) return kWeaponRifle;
-    if (rank == 3) return kWeaponShotgun;
-    if (rank == 2) return kWeaponSmg;
-    return kWeaponPistol;
-}
+// ---- Classificacao Estrita por Modelo Real ---------------------------------
 
-static uint64_t effectiveModelForRival(const RivalProfile& r) {
-    if (r.category == CAT_POLICE) {
-        if (r.rank >= 4) return kModelSwatHeavy;
-        if (r.rank == 3) return kModelSwatLight;
-    } else if (r.category == CAT_SHOP) {
-        if (r.rank >= 4) return kModelPrivSecHigh;
-        if (r.rank == 3) return kModelBouncerHigh;
-    }
-    return r.modelKey ? r.modelKey : kModelKoltL;
-}
-
-static uint32_t categoryAccentColor(int cat) {
-    switch (cat) {
-        case CAT_POLICE:     return 0x3B82F6FF;
-        case CAT_GANG:       return 0xEF4444FF;
-        case CAT_SHOP:       return 0xF59E0BFF;
-        case CAT_STREET:     return 0x10B981FF;
-        case CAT_ILLEGAL_OP: return 0xEAB308FF;
-        case CAT_MISSION:    return 0xA855F7FF;
-        default:             return 0x94A3B8FF;
-    }
-}
-
-static uint32_t categoryTitleColor(int cat) {
-    switch (cat) {
-        case CAT_POLICE:     return 0x60A5FAFF;
-        case CAT_GANG:       return 0xF87171FF;
-        case CAT_SHOP:       return 0xFBBF24FF;
-        case CAT_STREET:     return 0x34D399FF;
-        case CAT_ILLEGAL_OP: return 0xFDE047FF;
-        case CAT_MISSION:    return 0xC084FCFF;
-        default:             return 0xE5E7EBFF;
-    }
-}
-
-static void pushNews(const std::string& headline) {
-    g_newsFeed.insert(g_newsFeed.begin(), headline);
-    if (g_newsFeed.size() > 24) g_newsFeed.resize(24);
-}
-
-static bool isMissionEntitySafe(Entity e) {
-    if (!nativeExists(0xB24B442EEC7E6F09ull)) return false;
-    return ENTITY::IS_ENTITY_A_MISSION_ENTITY(e) != FALSE;
-}
-
-// Detecta nocaute/desmaio nao-letal (briga corpo a corpo, taser, queda incapacitante)
-static bool isPedKnockedOut(Ped p) {
-    if (!ENTITY::DOES_ENTITY_EXIST(p)) return false;
-    if (ENTITY::IS_ENTITY_DEAD(p) != FALSE) return false;
-    if (nativeExists(0x7736AFC7CCE82124ull) && PED::IS_PED_DEAD_OR_DYING(p, TRUE) != FALSE) return true;
-    if (nativeExists(0xA912A57F27C6BAF8ull) && PED::IS_PED_FATALLY_INJURED(p) != FALSE) return true;
-    if (nativeExists(0x4BEC7117B045331Cull) && PED::IS_PED_BEING_STUNNED(p, 0) != FALSE) return true;
-    if (nativeExists(0xA7E3A4AAB81B1688ull) && nativeExists(0x158C3F087DC97878ull)) {
-        if (PED::IS_PED_RAGDOLL(p) != FALSE) {
-            int hp = ENTITY::GET_ENTITY_HEALTH(p);
-            if (hp > 0 && hp <= 115) return true;
-        }
-    }
-    return false;
-}
-
-static bool isPedDefeated(Ped p) {
-    if (!ENTITY::DOES_ENTITY_EXIST(p)) return false;
-    return (ENTITY::IS_ENTITY_DEAD(p) != FALSE) || isPedKnockedOut(p);
-}
-
-static void classifyModel(uint64_t modelKey, bool isMissionEnt, int wantedLevel, int currentTerr,
+static void classifyModel(uint64_t modelKey, bool isMissionEnt, int /*wantedLevel*/, int currentTerr,
                           int& outCategory, int& outTerritory, std::string& outFaction) {
     outTerritory = currentTerr;
     outFaction.clear();
@@ -894,7 +578,7 @@ static void classifyModel(uint64_t modelKey, bool isMissionEnt, int wantedLevel,
         modelKey == kModelFinalChapG || modelKey == kModelFinalChapL ||
         modelKey == kModelFroBarbw  || modelKey == kModelFroCigar  ||
         modelKey == kModelFroExotc  || modelKey == kModelFroGasme) {
-        outCategory = CAT_ILLEGAL_OP; outFaction = "Outros Criminosos"; return;
+        outCategory = CAT_ILLEGAL_OP; outFaction = "Submundo de Leonida"; return;
     }
     if (modelKey == kModelCsDirtyCop1 || modelKey == kModelCsDirtyCop2 ||
         modelKey == kModelCsRacer1    || modelKey == kModelCsRacer2    ||
@@ -908,7 +592,7 @@ static void classifyModel(uint64_t modelKey, bool isMissionEnt, int wantedLevel,
         outCategory = CAT_POLICE; outFaction = "VCPD"; return;
     }
     if (modelKey == kModelMafia0 || modelKey == kModelMafia1 || modelKey == kModelMafia2) {
-        outCategory = CAT_GANG; outTerritory = TERR_VICE_BEACH; outFaction = "Italian Mafia"; return;
+        outCategory = isMissionEnt ? CAT_ILLEGAL_OP : CAT_GANG; outTerritory = TERR_VICE_BEACH; outFaction = "Italian Mafia"; return;
     }
     if (modelKey == kModelKingfishersL || modelKey == kModelKingfishers0 || modelKey == kModelKingfishersG) {
         outCategory = isMissionEnt ? CAT_ILLEGAL_OP : CAT_GANG; outTerritory = TERR_DOWNTOWN; outFaction = "Kingfishers"; return;
@@ -918,7 +602,7 @@ static void classifyModel(uint64_t modelKey, bool isMissionEnt, int wantedLevel,
     }
     if (modelKey == kModelPolillaL || modelKey == kModelPolilla0 || modelKey == kModelPolilla1 ||
         modelKey == kModelPolilla2 || modelKey == kModelPolillaG) {
-        outCategory = CAT_GANG; outTerritory = TERR_GRASSRIVERS; outFaction = "Polilla Negra"; return;
+        outCategory = isMissionEnt ? CAT_ILLEGAL_OP : CAT_GANG; outTerritory = TERR_GRASSRIVERS; outFaction = "Polilla Negra"; return;
     }
     if (modelKey == kModelSan4SanL || modelKey == kModelSan4San0 || modelKey == kModelSan4SanCooks ||
         modelKey == kModelSan4SanG || modelKey == kModelSan4SanF) {
@@ -935,311 +619,81 @@ static void classifyModel(uint64_t modelKey, bool isMissionEnt, int wantedLevel,
         outFaction = std::string("Missao (") + territoryName(currentTerr) + ")";
         return;
     }
-    if (wantedLevel >= 1) {
-        outCategory = CAT_POLICE; outFaction = "VCPD";
-    } else {
-        outCategory = CAT_STREET;
-        outFaction = std::string("Rua (") + territoryName(currentTerr) + ")";
-    }
+    outCategory = CAT_STREET;
+    outFaction = std::string("Rua (") + territoryName(currentTerr) + ")";
 }
 
-static std::string getModuleDir(HMODULE mod) {
-    char buf[MAX_PATH] = {};
-    DWORD len = GetModuleFileNameA(mod, buf, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return ".";
-    std::string s(buf, len);
-    size_t pos = s.find_last_of("\\/");
-    return (pos == std::string::npos) ? "." : s.substr(0, pos);
+static bool isIllegalOpLeaderModel(uint64_t mk) {
+    return mk == kModelKoltL || mk == kModelGuardiaL || mk == kModelFinalChapL ||
+           mk == kModelKingfishersL || mk == kModelM7MaraL || mk == kModelSan4SanL ||
+           mk == kModelPolillaL || mk == kModelCartel || mk == kModelCashCity;
 }
 
-static void initDefaultRoster() {
-    g_rivals.clear();
-    g_newsFeed.clear();
-    g_nextRivalId = 100;
-    g_killsPolice = 0;
-    for (int i = 0; i < 5; ++i) g_killsGangs[i] = 0;
-    g_killsShop = 0;
-    g_killsStreet = 0;
-    g_killsIllegalOp = 0;
-    g_killsMission = 0;
-
-    // 5 Gangues Territoriais
-    g_rivals.push_back({1, CAT_GANG, TERR_VICE_BEACH,    TEMP_COLD,       "Salvadore Cruz", "Italian Mafia", kModelMafia0,       kWeaponSmg,     2, 35, 0, 0, 0});
-    g_rivals.push_back({2, CAT_GANG, TERR_DOWNTOWN,      TEMP_AGGRESSIVE, "Victor Navarro", "Kingfishers",   kModelKingfishersL, kWeaponShotgun, 2, 30, 0, 0, 0});
-    g_rivals.push_back({3, CAT_GANG, TERR_PORT_GELLHORN, TEMP_LOYAL,      "Diego Mendoza",  "M7 Mara",       kModelM7MaraL,      kWeaponRifle,   3, 40, 0, 0, 0});
-    g_rivals.push_back({4, CAT_GANG, TERR_GRASSRIVERS,   TEMP_COWARD,     "Rafael Soto",    "Polilla Negra", kModelPolillaL,     kWeaponSmg,     2, 25, 0, 0, 0});
-    g_rivals.push_back({5, CAT_GANG, TERR_KEYS,          TEMP_AGGRESSIVE, "Hector Duarte",  "San4San",       kModelSan4SanL,     kWeaponShotgun, 2, 25, 0, 0, 0});
-
-    // Operacoes Ilegais (trio fixo de no maximo 3 NPCs especificos que evoluem a cada abate)
-    g_rivals.push_back({40, CAT_ILLEGAL_OP, TERR_DOWNTOWN,   TEMP_COLD,   "Kolt Jr.",      "Kolt e Associados", kModelKoltL,    kWeaponPistol, 1, 30, 0, 0, 0});
-    g_rivals.push_back({41, CAT_ILLEGAL_OP, TERR_KEYS,       TEMP_LOYAL,  "Irmao Guardia", "Irmaos Guardia",    kModelGuardiaL, kWeaponPistol, 1, 30, 0, 0, 0});
-    g_rivals.push_back({42, CAT_ILLEGAL_OP, TERR_VICE_BEACH, TEMP_COWARD, "Lil Yung PTT",  "PTT Youngin$",      kModelCashCity, kWeaponPistol, 1, 25, 0, 0, 0});
-
-    // Missoes / Historia
-    g_rivals.push_back({50, CAT_MISSION, TERR_DOWNTOWN,   TEMP_COLD,       "Tira Corrupto",   "Missao de Historia", kModelCsDirtyCop1, kWeaponShotgun, 2, 30, 0, 0, 0});
-    g_rivals.push_back({51, CAT_MISSION, TERR_VICE_BEACH, TEMP_AGGRESSIVE, "Mercenario Able", "Missao de Historia", kModelMissionAble, kWeaponRifle,   2, 30, 0, 0, 0});
-
-    // Policia (VCPD / SWAT)
-    g_rivals.push_back({10, CAT_POLICE, TERR_DOWNTOWN,   TEMP_LOYAL,      "Oficial Ramirez", "VCPD",        kModelCopMale,   kWeaponPistol,  1, 30, 0, 0, 0});
-    g_rivals.push_back({11, CAT_POLICE, TERR_VICE_BEACH, TEMP_AGGRESSIVE, "Sargento Vance",  "VCPD Tatica", kModelCopFemale, kWeaponShotgun, 2, 40, 0, 0, 0});
-
-    // Lojas & Seguranca
-    g_rivals.push_back({20, CAT_SHOP, TERR_DOWNTOWN,   TEMP_COWARD, "Dono da Ammu-Nation", "Comercio VC",  kModelAmmuCity,    kWeaponShotgun, 1, 20, 0, 0, 0});
-    g_rivals.push_back({21, CAT_SHOP, TERR_VICE_BEACH, TEMP_LOYAL,  "Seguranca Cole",      "Seg. Privada", kModelBouncerHigh, kWeaponSmg,     2, 25, 0, 0, 0});
-
-    // Civis & Rua
-    g_rivals.push_back({30, CAT_STREET, TERR_DOWNTOWN, TEMP_COWARD,     "Tommy da Rua",  "Civis de Leonida", kModelStreetCrimC, kWeaponPistol, 1, 20, 0, 0, 0});
-    g_rivals.push_back({31, CAT_STREET, TERR_KEYS,     TEMP_AGGRESSIVE, "Vini Mecanico", "Oficinas & Rua",   kModelMechanic,    kWeaponPistol, 1, 15, 0, 0, 0});
-
-    pushNews(tr(
-        "[LEONIDA] Sistema Nemesis v0.6 ativo em Vice City.",
-        "[LEONIDA] Nemesis System v0.6 active in Vice City.",
-        "[LEONIDA] Sistema Nemesis v0.6 activo en Vice City.",
-        "[LEONIDA] Systeme Nemesis v0.6 actif a Vice City.",
-        "[LEONIDA] Nemesis-System v0.6 in Vice City aktiv."
-    ));
-    pushNews(tr(
-        "[VCPD] Patrulhas de Leonida em alerta para reincidentes.",
-        "[VCPD] Leonida patrols on alert for repeat offenders.",
-        "[VCPD] Patrullas de Leonida en alerta por reincidentes.",
-        "[VCPD] Patrouilles de Leonida en alerte pour recidivistes.",
-        "[VCPD] Leonida-Streifen in Alarmbereitschaft."
-    ));
+// Protege NPCs de missoes da historia, mas libera guardas/chefes de Operacoes Ilegais em freeroam
+static bool isProtectedStoryPed(Entity e, int curTerr, int wanted) {
+    if (g_cfg.missionProtection && leonida::isStoryMissionActive()) return true;
+    if (!isMissionEntitySafe(e)) return false;
+    if (!g_cfg.opsAndMissions) return true;
+    uint64_t mk = getEntityModel64(e);
+    if (mk == 0) return true;
+    int cat = CAT_STREET, terr = curTerr;
+    std::string fac;
+    classifyModel(mk, true, wanted, curTerr, cat, terr, fac);
+    return cat != CAT_ILLEGAL_OP;
 }
 
-static void enforceIllegalOpCap() {
-    std::vector<int> opIdxs;
-    for (int i = 0; i < static_cast<int>(g_rivals.size()); ++i) {
-        if (g_rivals[i].category == CAT_ILLEGAL_OP) opIdxs.push_back(i);
-    }
-    while (static_cast<int>(opIdxs.size()) > kMaxIllegalOpRivals) {
-        int worstPos = 0;
-        for (int k = 1; k < static_cast<int>(opIdxs.size()); ++k) {
-            const auto& a = g_rivals[opIdxs[k]];
-            const auto& b = g_rivals[opIdxs[worstPos]];
-            if ((a.rank * 20 + a.revenge) < (b.rank * 20 + b.revenge)) worstPos = k;
-        }
-        g_rivals.erase(g_rivals.begin() + opIdxs[worstPos]);
-        opIdxs.clear();
-        for (int i = 0; i < static_cast<int>(g_rivals.size()); ++i) {
-            if (g_rivals[i].category == CAT_ILLEGAL_OP) opIdxs.push_back(i);
+// ---- Honra, Lojas & Aliados ------------------------------------------------
+
+static void adjustHonor(int delta, const char* reasonLocalized = nullptr) {
+    int prev = g_honor;
+    g_honor = clampInt(g_honor + delta, -100, 100);
+    g_honorHudUntilMs = GetTickCount64() + 5500;
+    if (g_honor != prev) {
+        requestSave(false);
+        if (reasonLocalized && reasonLocalized[0] != '\0') {
+            char body[140];
+            std::snprintf(body, sizeof(body), "%s (%s: %+d — %s)",
+                          reasonLocalized,
+                          tr("Honra", "Honor", "Honor", "Honneur", "Ehre"),
+                          g_honor, honorTierLabel(g_cfg.language, g_honor));
+            pushToast("HONRA",
+                      delta >= 0
+                          ? tr("Reputacao Positiva", "Positive Reputation", "Reputacion Positiva", "Reputation Positive", "Positiver Ruf")
+                          : tr("Reputacao Negativa", "Negative Reputation", "Reputacion Negativa", "Reputation Negative", "Negativer Ruf"),
+                      body,
+                      delta >= 0 ? leonida::kColHonorGood : leonida::kColHonorBad,
+                      3400, true);
         }
     }
 }
 
-static std::string buildRosterSnapshotText() {
-    std::ostringstream out;
-    out << "CFG|" << (g_cfgPresetFull ? 1 : 0) << "|" << (g_cfgNameCard ? 1 : 0) << "|"
-        << (g_cfgAutoAmbushes ? 1 : 0) << "|" << (g_cfgPoliceNemesis ? 1 : 0) << "|"
-        << (g_cfgOpsAndMissions ? 1 : 0) << "|" << (g_cfgShopsAndStreet ? 1 : 0) << "|"
-        << (g_cfgCombatMorale ? 1 : 0) << "|" << g_cfgLanguage << "\n";
-    out << "COUNTERS|" << g_killsPolice << "|"
-        << g_killsGangs[0] << "|" << g_killsGangs[1] << "|" << g_killsGangs[2] << "|"
-        << g_killsGangs[3] << "|" << g_killsGangs[4] << "|"
-        << g_killsShop << "|" << g_killsStreet << "|"
-        << g_killsIllegalOp << "|" << g_killsMission << "\n";
-    for (const auto& r : g_rivals) {
-        out << "RIVAL|" << r.id << "|" << r.category << "|" << r.territory << "|"
-            << r.name << "|" << r.faction << "|"
-            << r.modelKey << "|" << r.weaponKey << "|"
-            << r.rank << "|" << r.revenge << "|"
-            << r.encounters << "|" << r.scars << "|" << r.killsOnPlayer << "|"
-            << r.temperament << "\n";
-    }
-    for (const auto& n : g_newsFeed) {
-        out << "NEWS|" << n << "\n";
-    }
-    return out.str();
+static bool isShopBannedModel(uint64_t mk) {
+    for (uint64_t m : g_bannedShopModels) if (m == mk) return true;
+    return false;
 }
 
-static void saveRosterFileAsync(bool synchronous = false) {
-    if (g_rosterPath.empty()) return;
-    std::string path = g_rosterPath;
-    std::string payload = buildRosterSnapshotText();
-    auto writeFn = [path, payload]() {
-        std::lock_guard<std::mutex> lock(g_ioMutex);
-        std::ofstream out(path, std::ios::trunc);
-        if (out) out << payload;
-    };
-    if (synchronous) {
-        writeFn();
-    } else {
-        std::thread(writeFn).detach();
-    }
+static void banShopModel(uint64_t mk) {
+    if (mk == 0 || isShopBannedModel(mk)) return;
+    if (g_bannedShopModels.size() >= 24) g_bannedShopModels.erase(g_bannedShopModels.begin());
+    g_bannedShopModels.push_back(mk);
+    requestSave(false);
 }
 
-static void loadRosterFile() {
-    if (g_rosterPath.empty()) return;
-    std::lock_guard<std::mutex> lock(g_ioMutex);
-    std::ifstream in(g_rosterPath);
-    if (!in) return;
-    std::vector<RivalProfile> loaded;
-    std::vector<std::string> loadedNews;
-    std::string line;
-    uint64_t maxId = 99;
-    while (std::getline(in, line)) {
-        if (line.empty()) continue;
-        if (line.rfind("NEWS|", 0) == 0) {
-            loadedNews.push_back(line.substr(5));
-            continue;
-        }
-        std::vector<std::string> p;
-        std::stringstream ss(line);
-        std::string item;
-        while (std::getline(ss, item, '|')) p.push_back(item);
-        if (p.empty()) continue;
-        try {
-            if (p[0] == "CFG" && p.size() >= 8) {
-                g_cfgPresetFull     = (std::stoi(p[1]) != 0);
-                g_cfgNameCard       = (std::stoi(p[2]) != 0);
-                g_cfgAutoAmbushes   = (std::stoi(p[3]) != 0);
-                g_cfgPoliceNemesis  = (std::stoi(p[4]) != 0);
-                g_cfgOpsAndMissions = (std::stoi(p[5]) != 0);
-                g_cfgShopsAndStreet = (std::stoi(p[6]) != 0);
-                g_cfgCombatMorale   = (std::stoi(p[7]) != 0);
-                if (p.size() >= 9) {
-                    int lang = std::stoi(p[8]);
-                    if (lang >= 0 && lang < LANG_COUNT) g_cfgLanguage = lang;
-                }
-            } else if (p[0] == "COUNTERS" && p.size() >= 9) {
-                g_killsPolice = std::stoi(p[1]);
-                for (int i = 0; i < 5; ++i) g_killsGangs[i] = std::stoi(p[2 + i]);
-                g_killsShop = std::stoi(p[7]);
-                g_killsStreet = std::stoi(p[8]);
-                if (p.size() >= 11) {
-                    g_killsIllegalOp = std::stoi(p[9]);
-                    g_killsMission = std::stoi(p[10]);
-                }
-            } else if (p[0] == "RIVAL" && p.size() >= 13) {
-                RivalProfile r{};
-                r.id            = std::stoull(p[1]);
-                r.category      = std::stoi(p[2]);
-                r.territory     = std::stoi(p[3]);
-                r.name          = p[4];
-                r.faction       = p[5];
-                r.modelKey      = std::stoull(p[6]);
-                r.weaponKey     = static_cast<uint32_t>(std::stoul(p[7]));
-                r.rank          = std::stoi(p[8]);
-                r.revenge       = std::stoi(p[9]);
-                r.encounters    = std::stoi(p[10]);
-                r.scars         = std::stoi(p[11]);
-                r.killsOnPlayer = std::stoi(p[12]);
-                r.temperament   = (p.size() >= 14) ? std::stoi(p[13]) : static_cast<int>(r.id % 4);
-                if (r.id > maxId) maxId = r.id;
-                loaded.push_back(r);
-            }
-        } catch (...) {
-        }
-    }
-    if (!loaded.empty()) {
-        g_rivals = std::move(loaded);
-        g_nextRivalId = maxId + 1;
-        enforceIllegalOpCap();
-    }
-    if (!loadedNews.empty()) {
-        g_newsFeed = std::move(loadedNews);
-        if (g_newsFeed.size() > 24) g_newsFeed.resize(24);
-    }
+static AllyNpc* findAllyByPed(Ped p) {
+    if (!p.valid()) return nullptr;
+    for (auto& a : g_allies) if (a.ped == p) return &a;
+    return nullptr;
 }
 
-static bool loadNemesisCore() {
-    // ViceHook carrega .asi a partir de copias em %TEMP%/ViceHook; ViceHook.dll fica na pasta real mods
-    HMODULE vhMod = GetModuleHandleA("ViceHook.dll");
-    std::string vhDir  = vhMod ? getModuleDir(vhMod) : std::string();
-    std::string modDir = getModuleDir(g_selfModule);
-    std::string exeDir = getModuleDir(nullptr);
-    std::string candidates[5] = {
-        vhDir,
-        modDir,
-        exeDir + "\\mods",
-        exeDir,
-        ".\\mods"
-    };
-    std::string resolvedDir = !vhDir.empty() ? vhDir : modDir;
-    for (const auto& c : candidates) {
-        if (c.empty()) continue;
-        std::string testDll = c + "\\nemesis_core.dll";
-        if (GetFileAttributesA(testDll.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            resolvedDir = c;
-            break;
-        }
+static void clearAllAllies() {
+    for (auto& a : g_allies) {
+        if (a.markerId >= 0) mapMarkerRemove(a.markerId);
     }
-
-    std::string dllPath = resolvedDir + "\\nemesis_core.dll";
-    g_statePath  = resolvedDir + "\\nemesis_state.json";
-    g_rosterPath = resolvedDir + "\\nemesis_roster.txt";
-
-    // Sempre carrega o dossie/roster mesmo se a DLL falhar, para o sistema nunca ficar zerado
-    initDefaultRoster();
-    loadRosterFile();
-
-    g_core.dll = LoadLibraryA(dllPath.c_str());
-    if (!g_core.dll) {
-        g_core.dll = LoadLibraryA("nemesis_core.dll");
-    }
-    if (!g_core.dll) {
-        logLine(("[NemesisMod] ERRO: nao foi possivel carregar nemesis_core.dll em " + dllPath).c_str());
-        return false;
-    }
-
-    g_core.init                = reinterpret_cast<FnInit>(GetProcAddress(g_core.dll, "nemesis_init"));
-    g_core.push_event_json     = reinterpret_cast<FnPushEventJson>(GetProcAddress(g_core.dll, "nemesis_push_event_json"));
-    g_core.next_encounter_json = reinterpret_cast<FnNextEncounter>(GetProcAddress(g_core.dll, "nemesis_next_encounter_json"));
-    g_core.save                = reinterpret_cast<FnSave>(GetProcAddress(g_core.dll, "nemesis_save"));
-    g_core.load                = reinterpret_cast<FnLoad>(GetProcAddress(g_core.dll, "nemesis_load"));
-    g_core.free_string         = reinterpret_cast<FnFreeString>(GetProcAddress(g_core.dll, "nemesis_free_string"));
-    g_core.shutdown            = reinterpret_cast<FnShutdown>(GetProcAddress(g_core.dll, "nemesis_shutdown"));
-
-    if (!g_core.init || !g_core.push_event_json || !g_core.next_encounter_json ||
-        !g_core.save || !g_core.free_string || !g_core.shutdown) {
-        logLine("[NemesisMod] ERRO: exports C-ABI ausentes em nemesis_core.dll");
-        return false;
-    }
-
-    g_core.engine = g_core.init(20261216ull);
-    if (!g_core.engine) {
-        logLine("[NemesisMod] ERRO: nemesis_init retornou null");
-        return false;
-    }
-
-    if (g_core.load && GetFileAttributesA(g_statePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        char* res = g_core.load(g_core.engine, g_statePath.c_str());
-        if (res) {
-            logLine(("[NemesisMod] load: " + std::string(res)).c_str());
-            g_core.free_string(res);
-        }
-    }
-
-    logLine(("[NemesisMod] v1.0 conectado ao nemesis_core.dll em " + resolvedDir).c_str());
-    return true;
-}
-
-static void corePushEvent(uint64_t npcId, const char* kind, const char* tag) {
-    if (!g_core.ready()) return;
-    char json[512];
-    std::snprintf(
-        json, sizeof(json),
-        "{\"npc_id\":%llu,\"kind\":\"%s\",\"severity\":1.0,\"context\":\"%s\"}",
-        static_cast<unsigned long long>(npcId), kind, tag
-    );
-    char* resp = g_core.push_event_json(g_core.engine, json);
-    if (resp) g_core.free_string(resp);
-}
-
-static void coreSaveAll(bool synchronous = false) {
-    saveRosterFileAsync(synchronous);
-    if (!g_core.ready()) return;
-    char* resp = g_core.save(g_core.engine, g_statePath.c_str());
-    if (resp) g_core.free_string(resp);
-}
-
-static uint64_t getEntityModel64(Entity e) {
-    if (!ENTITY::DOES_ENTITY_EXIST(e)) return 0;
-    return vh::invoke<uint64_t>(0x6DEF2C9A2589560Cull, e);
+    g_allies.clear();
 }
 
 static void releaseNpcClean(Ped p) {
-    if (!ENTITY::DOES_ENTITY_EXIST(p)) return;
+    if (!p.valid() || !ENTITY::DOES_ENTITY_EXIST(p)) return;
     if (!ENTITY::IS_ENTITY_DEAD(p) && nativeExists(0xD8B095E444631F88ull)) {
         TASK::TASK_WANDER_STANDARD(p, 10.0f, 10);
     }
@@ -1248,7 +702,7 @@ static void releaseNpcClean(Ped p) {
     }
 }
 
-static void clearActiveRival(bool notify) {
+static void clearActiveRival(bool notifyUser) {
     if (g_activeMarker >= 0) {
         mapMarkerRemove(g_activeMarker);
         g_activeMarker = -1;
@@ -1259,120 +713,79 @@ static void clearActiveRival(bool notify) {
     g_escortPeds.clear();
     g_activeRivalIdx = -1;
     g_activeFleeing = false;
-    g_activeMaxHp = 200;
-    if (notify) showNotification(tr(
-        "Nemesis: rival ativo liberado.",
-        "Nemesis: active rival cleared.",
-        "Nemesis: rival activo liberado.",
-        "Nemesis: rival actif efface.",
-        "Nemesis: aktiver Rivale entfernt."
-    ));
-}
-
-static void applyPreset(bool fullMode) {
-    g_cfgPresetFull = fullMode;
-    g_cfgNameCard = true;
-    g_cfgPoliceNemesis = true;
-    g_cfgCombatMorale = true;
-    if (fullMode) {
-        g_cfgAutoAmbushes = true;
-        g_cfgOpsAndMissions = true;
-        g_cfgShopsAndStreet = true;
-        showNotification(tr(
-            "Nemesis: Preset COMPLETO ativado (todos os modulos ON)",
-            "Nemesis: FULL preset enabled (all modules ON)",
-            "Nemesis: Preset COMPLETO activado (todos los modulos ON)",
-            "Nemesis: Preset COMPLET active (tous les modules ON)",
-            "Nemesis: VOLL-Preset aktiviert (alle Module AN)"
-        ));
-    } else {
-        g_cfgAutoAmbushes = false;
-        g_cfgOpsAndMissions = true;
-        g_cfgShopsAndStreet = false;
-        showNotification(tr(
-            "Nemesis: Preset LEVE ativado (sem emboscadas automaticas)",
-            "Nemesis: LIGHT preset enabled (no auto-ambushes)",
-            "Nemesis: Preset LIGERO activado (sin emboscadas auto)",
-            "Nemesis: Preset LEGER active (sans embuscades auto)",
-            "Nemesis: LEICHT-Preset aktiviert (ohne Auto-Hinterhalte)"
-        ));
+    g_activeMaxHp = 220;
+    g_activeFarSinceMs = 0;
+    g_koChoice = KnockoutChoiceState{};
+    if (notifyUser) {
+        pushToast("CONFIG",
+                  tr("Rival ativo liberado", "Active rival cleared", "Rival activo liberado", "Rival actif libere", "Aktiver Rivale entfernt"),
+                  tr("Estado salvo com seguranca.", "State saved safely.", "Estado guardado.", "Etat sauvegarde.", "Status gespeichert."),
+                  leonida::kColHonorGood, 2600, true);
     }
-    coreSaveAll();
 }
 
-static void cycleLanguage() {
-    g_cfgLanguage = (g_cfgLanguage + 1) % LANG_COUNT;
-    coreSaveAll();
-    char msg[128];
-    std::snprintf(msg, sizeof(msg), "%s: %s",
-                  tr("Nemesis Idioma", "Nemesis Language", "Nemesis Idioma", "Nemesis Langue", "Nemesis Sprache"),
-                  languageName(g_cfgLanguage));
-    showNotification(msg);
+// ---- Gestao do Elenco de Rivais (Sem Bug de Clone por modelKey) ------------
+
+static int countLiveRivals() {
+    int n = 0;
+    for (const auto& r : g_rivals) if (r.status != STATUS_DEAD) ++n;
+    return n;
 }
 
-static void resetRankingAndMemory() {
-    clearActiveRival(false);
-    g_provokedNpcs.clear();
-    g_watchedWorldPed = Ped{};
-    g_watchedModelKey = 0;
-    g_watchedFactionHint.clear();
-    g_lastPoliceAmbushMs = 0;
-    g_lastGangAmbushMs = 0;
-    g_lastOpAmbushMs = 0;
-    g_lastCivilAmbushMs = 0;
-
-    initDefaultRoster();
-    DeleteFileA(g_statePath.c_str());
-    DeleteFileA(g_rosterPath.c_str());
-
-    if (g_core.dll && g_core.shutdown && g_core.init) {
-        if (g_core.engine) {
-            g_core.shutdown(g_core.engine);
-            g_core.engine = nullptr;
+static int findRivalByBoundPed(Ped p) {
+    if (!p.valid()) return -1;
+    if (g_activeRivalIdx >= 0 && g_activeRivalIdx < static_cast<int>(g_rivals.size()) && p == g_activePed) {
+        return g_activeRivalIdx;
+    }
+    for (int i = 0; i < static_cast<int>(g_rivals.size()); ++i) {
+        if (g_rivals[i].status != STATUS_DEAD && g_rivals[i].boundPed.valid() && g_rivals[i].boundPed == p) {
+            return i;
         }
-        g_core.engine = g_core.init(20261216ull);
     }
-
-    coreSaveAll(true);
-    g_confirmReset = false;
-    showNotification(tr(
-        "Nemesis: Ranking, Feed e memoria RESETADOS!",
-        "Nemesis: Ranking, Feed and memory RESET!",
-        "Nemesis: Ranking, Feed y memoria REINICIADOS!",
-        "Nemesis: Classement, Fil et memoire REINITIALISES!",
-        "Nemesis: Rangliste, Feed und Speicher ZURUECKGESETZT!"
-    ));
-    logLine("[NemesisMod] Ranking e memoria resetados pelo usuario.");
+    return -1;
 }
 
 static int pickBestRivalIdx(int wantCategory, int preferTerritory) {
+    int bestHunted = -1;
     int bestTerr = -1;
     int bestAny = -1;
+    auto scoreOf = [](const RivalProfile& r) {
+        return r.revenge + r.rank * 16 + r.killsOnPlayer * 14 + ((r.status == STATUS_HUNTED) ? 50 : 0);
+    };
     for (int i = 0; i < static_cast<int>(g_rivals.size()); ++i) {
         const auto& r = g_rivals[i];
-        if (r.category != wantCategory) continue;
-        int score = r.revenge + r.rank * 15 + r.killsOnPlayer * 10;
-        if (bestAny < 0 || score > (g_rivals[bestAny].revenge + g_rivals[bestAny].rank * 15 + g_rivals[bestAny].killsOnPlayer * 10)) {
+        if (r.status == STATUS_DEAD || r.category != wantCategory) continue;
+        if (r.status == STATUS_HUNTED && (bestHunted < 0 || scoreOf(r) > scoreOf(g_rivals[bestHunted]))) {
+            bestHunted = i;
+        }
+        if (bestAny < 0 || scoreOf(r) > scoreOf(g_rivals[bestAny])) {
             bestAny = i;
         }
         if ((wantCategory == CAT_GANG || wantCategory == CAT_ILLEGAL_OP) &&
             preferTerritory >= 0 && r.territory == preferTerritory) {
-            if (bestTerr < 0 || score > (g_rivals[bestTerr].revenge + g_rivals[bestTerr].rank * 15 + g_rivals[bestTerr].killsOnPlayer * 10)) {
+            if (bestTerr < 0 || scoreOf(r) > scoreOf(g_rivals[bestTerr])) {
                 bestTerr = i;
             }
         }
     }
+    if (bestHunted >= 0) return bestHunted;
     return (bestTerr >= 0) ? bestTerr : bestAny;
 }
 
-static int getFactionKillCount(int cat, int terr) {
-    if (cat == CAT_POLICE)     return g_killsPolice;
-    if (cat == CAT_SHOP)       return g_killsShop;
-    if (cat == CAT_STREET)     return g_killsStreet;
-    if (cat == CAT_ILLEGAL_OP) return g_killsIllegalOp;
-    if (cat == CAT_MISSION)    return g_killsMission;
-    if (terr >= 0 && terr < 5) return g_killsGangs[terr];
-    return 0;
+static int findMatchingIllegalOpRivalIdx(uint64_t modelKey, int terr, const std::string& factionHint) {
+    int byModel = -1, byFaction = -1, byTerr = -1, lowestRank = -1;
+    for (int i = 0; i < static_cast<int>(g_rivals.size()); ++i) {
+        const auto& r = g_rivals[i];
+        if (r.status == STATUS_DEAD || r.category != CAT_ILLEGAL_OP) continue;
+        if (modelKey != 0 && r.modelKey == modelKey) { byModel = i; break; }
+        if (!factionHint.empty() && r.faction == factionHint && byFaction < 0) byFaction = i;
+        if (r.territory == terr && byTerr < 0) byTerr = i;
+        if (lowestRank < 0 || r.rank < g_rivals[lowestRank].rank) lowestRank = i;
+    }
+    if (byModel >= 0) return byModel;
+    if (byFaction >= 0) return byFaction;
+    if (byTerr >= 0) return byTerr;
+    return lowestRank;
 }
 
 static int incrementFactionKillCount(int cat, int terr) {
@@ -1385,182 +798,99 @@ static int incrementFactionKillCount(int cat, int terr) {
     return 0;
 }
 
-static void triggerSuccessionIfLeader(const RivalProfile& fallen) {
-    if (fallen.rank < 4) return;
+static void triggerSuccessionIfLeader(const RivalProfile& fallen, bool wasExecuted) {
+    if (!wasExecuted && fallen.rank < 4) return;
     for (auto& ally : g_rivals) {
-        if (ally.id != fallen.id && ally.category == fallen.category && ally.rank < 4) {
+        if (ally.id != fallen.id && ally.status != STATUS_DEAD &&
+            ally.category == fallen.category && ally.rank < 4) {
             ally.rank += 1;
-            ally.revenge = (ally.revenge + 15 > 100) ? 100 : (ally.revenge + 15);
-            ally.weaponKey = weaponForRank(ally.category, ally.rank);
-            char news[180];
-            std::snprintf(news, sizeof(news), tr(
-                "[SUCESSAO] %s assumiu como %s (%s)!",
-                "[SUCCESSION] %s rose as %s (%s)!",
-                "[SUCESION] %s asumio como %s (%s)!",
-                "[SUCCESSION] %s devient %s (%s)!",
-                "[NACHFOLGE] %s uebernahm als %s (%s)!"
-            ), ally.name.c_str(), rankLabel(ally.category, ally.rank), ally.faction.c_str());
-            pushNews(news);
-            showNotification(news);
+            ally.revenge = clampInt(ally.revenge + 22, 0, 100);
+            ally.weaponKey = weaponForRival(ally);
+            g_core.pushEvent(ally, rankLabelLang(g_cfg.language, ally.category, ally.rank),
+                             "rancor", "Jurou vinganca pela queda de " + fallen.name);
+            char title[120];
+            char body[160];
+            std::snprintf(title, sizeof(title), "%s: %s",
+                          tr("SUCESSAO DE FACCAO", "FACTION SUCCESSION", "SUCESION DE BANDA", "SUCCESSION", "NACHFOLGE"),
+                          ally.name.c_str());
+            std::snprintf(body, sizeof(body), "%s (%s) — %s %s!",
+                          rankLabelLang(g_cfg.language, ally.category, ally.rank),
+                          ally.faction.c_str(),
+                          tr("jurou vingar", "swore to avenge", "juro vengar a", "jure de venger", "schwor Rache fuer"),
+                          fallen.name.c_str());
+            pushNews(std::string("[SUCESSAO] ") + ally.name + " -> " + rankLabelLang(g_cfg.language, ally.category, ally.rank));
+            pushToast("SUCESSAO", title, body, categoryAccentColor(ally.category), 4200, true);
             break;
         }
     }
 }
 
-static int findMatchingIllegalOpRivalIdx(uint64_t modelKey, int terr, const std::string& factionHint) {
-    int byModel = -1;
-    int byFaction = -1;
-    int byTerr = -1;
-    int lowestRank = -1;
-    for (int i = 0; i < static_cast<int>(g_rivals.size()); ++i) {
-        const auto& r = g_rivals[i];
-        if (r.category != CAT_ILLEGAL_OP) continue;
-        if (modelKey != 0 && r.modelKey == modelKey) { byModel = i; break; }
-        if (!factionHint.empty() && r.faction == factionHint && byFaction < 0) byFaction = i;
-        if (r.territory == terr && byTerr < 0) byTerr = i;
-        if (lowestRank < 0 || r.rank < g_rivals[lowestRank].rank) lowestRank = i;
-    }
-    if (byModel >= 0) return byModel;
-    if (byFaction >= 0) return byFaction;
-    if (byTerr >= 0) return byTerr;
-    return lowestRank;
-}
-
-static void recordFactionKillEscalation(int cat, int terr, const std::string& factionHint, uint64_t killedModelKey = 0) {
-    int count = incrementFactionKillCount(cat, terr);
-
-    // Operacoes Ilegais: trio fixo (max 3 NPCs especificos) que sobem de nivel diretamente a cada abate
-    if (cat == CAT_ILLEGAL_OP) {
-        int idx = findMatchingIllegalOpRivalIdx(killedModelKey, terr, factionHint);
-        if (idx >= 0) {
-            RivalProfile& r = g_rivals[idx];
-            r.scars += 1;
-            r.revenge = (r.revenge + 15 > 100) ? 100 : (r.revenge + 15);
-            bool leveledUp = false;
-            if (r.rank < 4) {
-                r.rank += 1;
-                r.weaponKey = weaponForRank(r.category, r.rank);
-                leveledUp = true;
-            }
-            corePushEvent(r.id, "rancor", "abate_op_ilegal_especifico");
-            char msg[220];
-            if (leveledUp) {
-                std::snprintf(msg, sizeof(msg), tr(
-                    "OP. ILEGAL [%s]: %s subiu para Nivel %d (%s)!",
-                    "ILLEGAL OP [%s]: %s leveled up to Rank %d (%s)!",
-                    "OP. ILEGAL [%s]: %s subio a Nivel %d (%s)!",
-                    "OP. ILLEGALE [%s]: %s monte Niveau %d (%s)!",
-                    "ILLEGAL OP [%s]: %s stieg auf Rang %d (%s)!"
-                ), r.faction.c_str(), r.name.c_str(), r.rank, rankLabel(r.category, r.rank));
-                pushNews(std::string(tr("[OP.ILEGAL] ", "[ILLEGAL OP] ", "[OP.ILEGAL] ", "[OP.ILLEGALE] ", "[ILLEGAL OP] ")) + r.name + " -> Nv." + std::to_string(r.rank) + " (" + rankLabel(r.category, r.rank) + ")");
-            } else {
-                std::snprintf(msg, sizeof(msg), tr(
-                    "OP. ILEGAL [%s]: %s no Nivel MAX (%s | Rancor %d)",
-                    "ILLEGAL OP [%s]: %s at MAX Rank (%s | Grudge %d)",
-                    "OP. ILEGAL [%s]: %s en Nivel MAX (%s | Rencor %d)",
-                    "OP. ILLEGALE [%s]: %s au Niveau MAX (%s | Rancune %d)",
-                    "ILLEGAL OP [%s]: %s auf MAX-Rang (%s | Groll %d)"
-                ), r.faction.c_str(), r.name.c_str(), rankLabel(r.category, r.rank), r.revenge);
-            }
-            coreSaveAll();
-            showNotification(msg);
-            logLine((std::string("[NemesisMod] ") + msg).c_str());
-            return;
-        }
-    }
-
-    int idx = pickBestRivalIdx(cat, terr);
-    if (idx >= 0) {
-        RivalProfile& r = g_rivals[idx];
-        r.revenge = (r.revenge + 8 > 100) ? 100 : (r.revenge + 8);
-        bool promoted = false;
-        if (count % 3 == 0 && r.rank < 4) {
-            r.rank += 1;
-            r.weaponKey = weaponForRank(r.category, r.rank);
-            promoted = true;
-        }
-        corePushEvent(r.id, "rancor", "abate_mesma_faccao");
-
-        const char* facLabel = factionHint.empty() ? r.faction.c_str() : factionHint.c_str();
-        char msg[220];
-        if (promoted) {
-            std::snprintf(msg, sizeof(msg), tr(
-                "ABATES [%s]: %d! %s subiu para %s!",
-                "KILLS [%s]: %d! %s promoted to %s!",
-                "BAJAS [%s]: %d! %s subio a %s!",
-                "ELIMINATIONS [%s]: %d! %s promu %s!",
-                "KILLS [%s]: %d! %s befoerdert zu %s!"
-            ), facLabel, count, r.name.c_str(), rankLabel(r.category, r.rank));
-            pushNews(std::string(tr("[PROMOCAO] ", "[PROMOTED] ", "[ASCENSO] ", "[PROMOTION] ", "[AUFSTIEG] ")) + r.name + " -> " + rankLabel(r.category, r.rank) + " (" + facLabel + ")");
+// Captura ou atualiza rival garantindo identidade unica por Ped (sem clonar todo policial da rua!)
+static int promoteOrCaptureWorldNpc(Ped worldPed, uint64_t modelKey, int category, int territory,
+                                    const std::string& factionHint, const char* rustEventKind,
+                                    const std::string& reasonDetail, bool killedPlayer, int defeatCause) {
+    // 1. Se esse Ped especifico ja estava vinculado a um rival existente, evolui o mesmo rival
+    int boundIdx = findRivalByBoundPed(worldPed);
+    if (boundIdx >= 0) {
+        RivalProfile& r = g_rivals[boundIdx];
+        if (killedPlayer) {
+            r.killsOnPlayer += 1;
+            r.rank = clampInt(r.rank + 1, 1, 4);
+            r.revenge = clampInt(r.revenge + 25, 0, 100);
+            registerDefeatAdaptation(r, CAUSE_KILLED_PLAYER);
         } else {
-            std::snprintf(msg, sizeof(msg), tr(
-                "Abates [%s]: %d (Rancor de %s: %d)",
-                "Kills [%s]: %d (%s Grudge: %d)",
-                "Bajas [%s]: %d (Rencor de %s: %d)",
-                "Eliminations [%s]: %d (Rancune %s: %d)",
-                "Kills [%s]: %d (%s Groll: %d)"
-            ), facLabel, count, r.name.c_str(), r.revenge);
+            r.scars += 1;
+            r.revenge = clampInt(r.revenge + 15, 0, 100);
+            if (defeatCause != CAUSE_NONE) registerDefeatAdaptation(r, defeatCause);
         }
-        coreSaveAll();
-        showNotification(msg);
-        logLine((std::string("[NemesisMod] ") + msg).c_str());
-    } else {
-        coreSaveAll();
-    }
-}
-
-static int promoteOrCaptureWorldNpc(uint64_t modelKey, int category, int territory,
-                                    const std::string& factionHint,
-                                    const char* reasonTag, bool killedPlayer) {
-    for (int i = 0; i < static_cast<int>(g_rivals.size()); ++i) {
-        if (g_rivals[i].category == category && g_rivals[i].modelKey == modelKey) {
-            RivalProfile& r = g_rivals[i];
-            if (killedPlayer) {
-                r.killsOnPlayer += 1;
-                r.rank = (r.rank < 4) ? (r.rank + 1) : 4;
-                r.revenge = (r.revenge + 25 > 100) ? 100 : (r.revenge + 25);
-            } else {
-                r.scars += 1;
-                r.revenge = (r.revenge + 15 > 100) ? 100 : (r.revenge + 15);
-            }
-            r.encounters += 1;
-            r.weaponKey = weaponForRank(r.category, r.rank);
-            corePushEvent(r.id, killedPlayer ? "rancor" : "dano_grave", reasonTag);
-            coreSaveAll();
-            return i;
-        }
+        r.encounters += 1;
+        r.weaponKey = weaponForRival(r);
+        g_core.pushEvent(r, rankLabelLang(g_cfg.language, r.category, r.rank), rustEventKind, reasonDetail);
+        requestSave(false);
+        return boundIdx;
     }
 
-    // Respeita limite fixo de no maximo 3 NPCs especificos nas Operacoes Ilegais
+    // 2. Respeita teto de 3 operadores especificos em Operacoes Ilegais
     if (category == CAT_ILLEGAL_OP) {
         int opCount = 0;
-        for (const auto& r : g_rivals) if (r.category == CAT_ILLEGAL_OP) ++opCount;
+        for (const auto& r : g_rivals) if (r.status != STATUS_DEAD && r.category == CAT_ILLEGAL_OP) ++opCount;
         if (opCount >= kMaxIllegalOpRivals) {
             int idx = findMatchingIllegalOpRivalIdx(modelKey, territory, factionHint);
             if (idx >= 0) {
                 RivalProfile& r = g_rivals[idx];
+                r.boundPed = worldPed;
                 if (killedPlayer) {
                     r.killsOnPlayer += 1;
-                    r.rank = (r.rank < 4) ? (r.rank + 1) : 4;
-                    r.revenge = (r.revenge + 25 > 100) ? 100 : (r.revenge + 25);
+                    r.rank = clampInt(r.rank + 1, 1, 4);
+                    r.revenge = clampInt(r.revenge + 25, 0, 100);
+                    registerDefeatAdaptation(r, CAUSE_KILLED_PLAYER);
                 } else {
                     r.scars += 1;
-                    r.revenge = (r.revenge + 15 > 100) ? 100 : (r.revenge + 15);
+                    r.revenge = clampInt(r.revenge + 15, 0, 100);
+                    if (defeatCause != CAUSE_NONE) registerDefeatAdaptation(r, defeatCause);
                 }
                 r.encounters += 1;
-                r.weaponKey = weaponForRank(r.category, r.rank);
-                corePushEvent(r.id, killedPlayer ? "rancor" : "dano_grave", reasonTag);
-                coreSaveAll();
+                g_core.pushEvent(r, rankLabelLang(g_cfg.language, r.category, r.rank), rustEventKind, reasonDetail);
+                requestSave(false);
                 return idx;
             }
         }
     }
 
-    size_t capNemeses = static_cast<size_t>(clampIntVal(g_cfgMaxActiveNemeses, 3, 24));
-    while (g_rivals.size() >= capNemeses) {
+    // 3. Mantem o dossie enxuto no limite max_active_nemeses (removendo mortos primeiro, depois menor rancor)
+    int capNemeses = clampInt(g_cfg.maxActiveNemeses, 3, 24);
+    for (size_t i = 0; i < g_rivals.size() && static_cast<int>(g_rivals.size()) >= capNemeses; ) {
+        if (static_cast<int>(i) != g_activeRivalIdx && g_rivals[i].status == STATUS_DEAD) {
+            g_rivals.erase(g_rivals.begin() + static_cast<std::ptrdiff_t>(i));
+            if (g_activeRivalIdx > static_cast<int>(i)) --g_activeRivalIdx;
+        } else {
+            ++i;
+        }
+    }
+    while (countLiveRivals() >= capNemeses && !g_rivals.empty()) {
         int worst = -1;
         for (int i = 0; i < static_cast<int>(g_rivals.size()); ++i) {
-            if (i == g_activeRivalIdx) continue;
+            if (i == g_activeRivalIdx || g_rivals[i].status == STATUS_HUNTED) continue;
             if (worst < 0 || g_rivals[i].revenge < g_rivals[worst].revenge) worst = i;
         }
         if (worst < 0) break;
@@ -1568,120 +898,81 @@ static int promoteOrCaptureWorldNpc(uint64_t modelKey, int category, int territo
         if (g_activeRivalIdx > worst) --g_activeRivalIdx;
     }
 
+    // 4. Cria novo Nemesis unico com nome sem repeticao!
     RivalProfile nr{};
-    nr.id = g_nextRivalId++;
-    nr.category = category;
-    nr.territory = territory;
-    nr.temperament = static_cast<int>((nr.id ^ modelKey) % 4);
+    nr.id          = g_nextRivalId++;
+    nr.category    = category;
+    nr.territory   = territory;
+    nr.temperament = static_cast<int>((nr.id ^ (modelKey >> 7)) % 4);
+    nr.name        = pickUniqueRivalName(category, nr.id, g_rivals);
+    nr.boundPed    = worldPed;
 
     if (category == CAT_POLICE) {
-        nr.name = kCopNames[nr.id % (sizeof(kCopNames) / sizeof(kCopNames[0]))];
-        nr.faction = factionHint.empty() ? "VCPD" : factionHint;
+        nr.faction  = factionHint.empty() ? "VCPD" : factionHint;
         nr.modelKey = modelKey ? modelKey : kModelCopMale;
     } else if (category == CAT_SHOP) {
-        nr.name = kShopNames[nr.id % (sizeof(kShopNames) / sizeof(kShopNames[0]))];
-        nr.faction = factionHint.empty() ? "Lojas & Seguranca" : factionHint;
+        nr.faction  = factionHint.empty() ? "Lojas & Seguranca" : factionHint;
         nr.modelKey = modelKey ? modelKey : kModelAmmuCity;
     } else if (category == CAT_STREET) {
-        nr.name = kStreetNames[nr.id % (sizeof(kStreetNames) / sizeof(kStreetNames[0]))];
-        nr.faction = factionHint.empty() ? (std::string("Rua (") + territoryName(territory) + ")") : factionHint;
+        nr.faction  = factionHint.empty() ? (std::string("Rua (") + territoryName(territory) + ")") : factionHint;
         nr.modelKey = modelKey ? modelKey : kModelStreetCrimC;
     } else if (category == CAT_ILLEGAL_OP) {
-        nr.name = kIllegalOpNames[nr.id % (sizeof(kIllegalOpNames) / sizeof(kIllegalOpNames[0]))];
-        nr.faction = factionHint.empty() ? "Operacao Ilegal" : factionHint;
+        nr.faction  = factionHint.empty() ? "Submundo de Leonida" : factionHint;
         nr.modelKey = modelKey ? modelKey : kModelKoltL;
     } else if (category == CAT_MISSION) {
-        nr.name = kMissionNames[nr.id % (sizeof(kMissionNames) / sizeof(kMissionNames[0]))];
-        nr.faction = factionHint.empty() ? "Missao de Historia" : factionHint;
+        nr.faction  = factionHint.empty() ? "Missao de Historia" : factionHint;
         nr.modelKey = modelKey ? modelKey : kModelCsDirtyCop1;
     } else {
-        nr.name = kGangNames[nr.id % (sizeof(kGangNames) / sizeof(kGangNames[0]))];
-        nr.faction = factionHint.empty() ? territoryGangName(territory) : factionHint;
+        nr.faction  = factionHint.empty() ? territoryGangName(territory) : factionHint;
         nr.modelKey = modelKey ? modelKey : territoryBaseModel(territory);
     }
 
-    nr.rank = killedPlayer ? 2 : 1;
-    nr.weaponKey = weaponForRank(nr.category, nr.rank);
-    nr.revenge = killedPlayer ? 55 : 40;
-    nr.encounters = 1;
-    nr.scars = killedPlayer ? 0 : 1;
+    nr.rank          = killedPlayer ? 2 : 1;
+    nr.revenge       = killedPlayer ? 60 : 45;
+    nr.encounters    = 1;
+    nr.scars         = killedPlayer ? 0 : 1;
     nr.killsOnPlayer = killedPlayer ? 1 : 0;
+    registerDefeatAdaptation(nr, killedPlayer ? CAUSE_KILLED_PLAYER : defeatCause);
 
     g_rivals.push_back(nr);
     int newIdx = static_cast<int>(g_rivals.size()) - 1;
-    corePushEvent(nr.id, killedPlayer ? "rancor" : "dano_grave", reasonTag);
-    pushNews(std::string(tr("[NOVO RIVAL] ", "[NEW RIVAL] ", "[NUEVO RIVAL] ", "[NOUVEAU RIVAL] ", "[NEUER RIVALE] ")) + nr.name + " (" + nr.faction + " | " + temperamentLabel(nr.temperament) + ")");
-    coreSaveAll();
+    g_core.syncRival(nr, rankLabelLang(g_cfg.language, nr.category, nr.rank));
+    g_core.pushEvent(nr, rankLabelLang(g_cfg.language, nr.category, nr.rank), rustEventKind, reasonDetail);
+
+    pushNews(std::string(tr("[NOVO NEMESIS] ", "[NEW NEMESIS] ", "[NUEVO NEMESIS] ", "[NOUVEAU NEMESIS] ", "[NEUER NEMESIS] ")) +
+             nr.name + " (" + nr.faction + " | " + dynamicTitleForRival(g_cfg.language, nr) + ")");
+    requestSave(false);
     return newIdx;
 }
 
-static int buffRivalPed(Ped ped, const RivalProfile& r) {
-    int maxHp = 200 + (r.rank - 1) * 90 + (r.temperament == TEMP_AGGRESSIVE ? 40 : 0);
-    if (nativeExists(0x7A68274AE9918309ull)) {
-        ENTITY::SET_ENTITY_MAX_HEALTH(ped, maxHp);
+static void recordFactionKillEscalation(int cat, int terr, const std::string& factionHint, uint64_t killedModelKey) {
+    int count = incrementFactionKillCount(cat, terr);
+    int idx = (cat == CAT_ILLEGAL_OP)
+        ? findMatchingIllegalOpRivalIdx(killedModelKey, terr, factionHint)
+        : pickBestRivalIdx(cat, terr);
+
+    if (idx >= 0) {
+        RivalProfile& r = g_rivals[idx];
+        r.revenge = clampInt(r.revenge + ((cat == CAT_ILLEGAL_OP) ? 14 : 8), 0, 100);
+        bool promoted = false;
+        if (((cat == CAT_ILLEGAL_OP) || (count % 3 == 0)) && r.rank < 4) {
+            r.rank += 1;
+            r.weaponKey = weaponForRival(r);
+            promoted = true;
+        }
+        g_core.pushEvent(r, rankLabelLang(g_cfg.language, r.category, r.rank),
+                         "rancor", "Aliados abatidos em " + std::string(territoryName(terr)));
+        if (promoted) {
+            std::string title = std::string(tr(" Rival Promovido: ", "Rival Promoted: ", "Rival Ascendido: ", "Rival Promu: ", "Rivale Befoerdert: ")) + r.name;
+            std::string body  = std::string(rankLabelLang(g_cfg.language, r.category, r.rank)) + " (" + r.faction + ")";
+            pushNews("[PROMOCAO] " + r.name + " -> " + body);
+            pushToast("PROMOCAO", title, body, categoryAccentColor(r.category), 3600, true);
+        }
     }
-    ENTITY::SET_ENTITY_HEALTH(ped, maxHp, Entity{}, FALSE, FALSE);
-    return maxHp;
+    requestSave(false);
 }
 
-static bool promoteLoadedMapNpcToActiveNemesis(bool silentIfNone) {
-    Ped me = PLAYER::PLAYER_PED_ID();
-    if (!nativeExists(0x58807E9B3CC54789ull)) return false;
-
-    Vector3 pos = ENTITY::GET_ENTITY_COORDS(me, TRUE);
-    int terr = detectTerritoryFromCoords(pos);
-    int wanted = PLAYER::GET_PLAYER_WANTED_LEVEL(me);
-
-    Ped target{};
-    BOOL found = PED::GET_CLOSEST_PED(pos, 35.0f, TRUE, TRUE,
-                                      reinterpret_cast<uint64_t>(&target),
-                                      FALSE, TRUE, -1, 0);
-    if (!found || !ENTITY::DOES_ENTITY_EXIST(target) || target == me || ENTITY::IS_ENTITY_DEAD(target)) {
-        if (!silentIfNone) showNotification(tr(
-            "Nemesis: nenhum NPC vivo carregado perto de voce.",
-            "Nemesis: no live loaded NPC found near you.",
-            "Nemesis: ningun NPC vivo cargado cerca de ti.",
-            "Nemesis: aucun PNJ vivant trouve pres de vous.",
-            "Nemesis: kein lebender NPC in deiner Naehe."
-        ));
-        return false;
-    }
-
-    clearActiveRival(false);
-
-    uint64_t mk = getEntityModel64(target);
-    bool isMiss = isMissionEntitySafe(target);
-    int cat = CAT_STREET;
-    int rTerr = terr;
-    std::string facHint;
-    classifyModel(mk, isMiss, wanted, terr, cat, rTerr, facHint);
-
-    int idx = promoteOrCaptureWorldNpc(mk, cat, rTerr, facHint, "npc_carregado_promovido_ao_vivo", false);
-    RivalProfile& r = g_rivals[idx];
-
-    g_activeMaxHp = buffRivalPed(target, r);
-    giveWeapon(target, weaponForRank(r.category, r.rank));
-    if (nativeExists(0xF8453B7B0E991B7Bull)) {
-        TASK::TASK_COMBAT_PED(target, me, 0, 0, 16, 0);
-    }
-
-    g_activeMarker = mapMarkerAddForEntity(target, VH_MARKER_OBJECTIVE);
-    g_activePed = target;
-    g_activeRivalIdx = idx;
-    g_activeFleeing = false;
-
-    char msg[220];
-    std::snprintf(msg, sizeof(msg), tr(
-        "NPC DO MAPA VIROU NEMESIS: %s (%s | %s)!",
-        "MAP NPC BECAME NEMESIS: %s (%s | %s)!",
-        "NPC DEL MAPA ES NEMESIS: %s (%s | %s)!",
-        "PNJ DE CARTE DEVIENT NEMESIS: %s (%s | %s)!",
-        "KARTEN-NPC WURDE NEMESIS: %s (%s | %s)!"
-    ), r.name.c_str(), r.faction.c_str(), temperamentLabel(r.temperament));
-    showNotification(msg);
-    logLine((std::string("[NemesisMod] ") + msg).c_str());
-    return true;
-}
+// ---- Ativacao de Encontros & Retornos Cinematograficos ---------------------
 
 static bool snapToSafeGround(const Vector3& raw, Vector3& outPos) {
     outPos = raw;
@@ -1694,10 +985,11 @@ static bool snapToSafeGround(const Vector3& raw, Vector3& outPos) {
         }
     }
     if (nativeExists(0x9CE61954D5D63565ull)) {
-        float gz = raw.z;
+        alignas(8) float gz = raw.z;
         Vector3 normal{};
-        // Checa apenas +2.5m acima do nivel da rua (nunca +18m) para evitar spawn em telhados
-        if (MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD(Vector3{raw.x, raw.y, raw.z + 2.5f}, reinterpret_cast<uint64_t>(&gz), reinterpret_cast<uint64_t>(&normal)) &&
+        if (MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD(Vector3{raw.x, raw.y, raw.z + 2.5f},
+                                                       reinterpret_cast<uint64_t>(&gz),
+                                                       reinterpret_cast<uint64_t>(&normal)) &&
             std::fabs(gz - raw.z) <= 2.5f) {
             outPos.z = gz + 0.25f;
             return true;
@@ -1721,36 +1013,69 @@ static void findSmartSpawnCoord(Ped me, bool isAutomatic, Vector3& outPos, float
         Vector3 raw{myPos.x - std::sin(rad) * dist, myPos.y + std::cos(rad) * dist, myPos.z};
         Vector3 candidate{};
         bool snapped = snapToSafeGround(raw, candidate);
-        float dx = candidate.x - myPos.x;
-        float dy = candidate.y - myPos.y;
-        float d2 = dx * dx + dy * dy;
-        if (snapped && d2 >= 120.0f && std::fabs(candidate.z - myPos.z) <= 2.5f) {
+        float dx = candidate.x - myPos.x, dy = candidate.y - myPos.y;
+        if (snapped && (dx * dx + dy * dy >= 120.0f) && std::fabs(candidate.z - myPos.z) <= 2.5f) {
             outPos = candidate;
             outHeading = std::atan2(myPos.x - candidate.x, myPos.y - candidate.y) * 57.2957795f;
             return;
         }
     }
     outPos = ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(me, Vector3{randFloat(-5.0f, 5.0f), minDist, 0.0f});
-    if (!snapToSafeGround(outPos, outPos)) {
-        outPos.z = myPos.z;
-    }
+    if (!snapToSafeGround(outPos, outPos)) outPos.z = myPos.z;
     outHeading = myHeading + 180.0f;
 }
 
-static void spawnRivalByCategory(int wantCategory, bool isAutomatic) {
+static void engageActiveNemesisEncounter(int rivalIdx, Ped targetPed, Ped me, bool isReturningVendetta, bool startCombatNow = true) {
+    if (rivalIdx < 0 || rivalIdx >= static_cast<int>(g_rivals.size())) return;
+    RivalProfile& r = g_rivals[rivalIdx];
+    r.boundPed = targetPed;
+    if (r.status == STATUS_HUNTED) r.status = STATUS_ACTIVE;
+
+    g_activeMaxHp     = applyRivalTacticsAndBuffs(targetPed, me, r, startCombatNow);
+    g_activeMarker    = mapMarkerAddForEntity(targetPed, VH_MARKER_OBJECTIVE);
+    g_activePed       = targetPed;
+    g_activeRivalIdx  = rivalIdx;
+    g_activeFleeing   = false;
+    g_activeFarSinceMs = 0;
+    g_koChoice        = KnockoutChoiceState{};
+
+    uint32_t accent = categoryAccentColor(r.category);
+    setOverheadBark(targetPed, contextualTauntForRival(g_cfg.language, r), accent, 4200);
+
+    if (isReturningVendetta || r.encounters >= 2 || r.killsOnPlayer >= 1) {
+        triggerSubtleCamImpact(0.18f);
+        std::string header = std::string(categoryLabelLang(g_cfg.language, r.category)) + " — " +
+            tr("ACERTO DE CONTAS ($", "VENDETTA BOUNTY ($", "AJUSTE DE CUENTAS ($", "VENDETTA ($", "BLUTRACHE ($") +
+            std::to_string(r.bountyDollars()) + ")";
+        g_vendettaBanner.trigger(
+            header,
+            r.name + " • " + dynamicTitleForRival(g_cfg.language, r),
+            memoryLineForRival(g_cfg.language, r),
+            accent,
+            4000
+        );
+    } else {
+        char body[160];
+        std::snprintf(body, sizeof(body), "%s | %s | Bounty: $%d",
+                      r.faction.c_str(), tacticSummaryForRival(g_cfg.language, r), r.bountyDollars());
+        pushToast("HOSTIL", r.name + " — " + dynamicTitleForRival(g_cfg.language, r), body, accent, 3800, true);
+    }
+}
+
+static void spawnRivalByCategory(int wantCategory, bool isAutomatic, int forcedRivalIdx = -1) {
     Ped me = PLAYER::PLAYER_PED_ID();
     Vector3 myPos = ENTITY::GET_ENTITY_COORDS(me, TRUE);
     int curTerr = detectTerritoryFromCoords(myPos);
 
-    int idx = pickBestRivalIdx(wantCategory, curTerr);
-    if (idx < 0) {
-        if (!isAutomatic) showNotification(tr(
-            "Nemesis: nenhum rival disponivel nessa categoria.",
-            "Nemesis: no rival available in this category.",
-            "Nemesis: ningun rival disponible en esta categoria.",
-            "Nemesis: aucun rival disponible dans cette categorie.",
-            "Nemesis: kein Rivale in dieser Kategorie verfuegbar."
-        ));
+    int idx = (forcedRivalIdx >= 0) ? forcedRivalIdx : pickBestRivalIdx(wantCategory, curTerr);
+    if (idx < 0 || idx >= static_cast<int>(g_rivals.size()) || g_rivals[idx].status == STATUS_DEAD) {
+        if (!isAutomatic) {
+            pushToast("CONFIG",
+                      tr("Nenhum rival disponivel", "No rival available", "Ningun rival disponible", "Aucun rival disponible", "Kein Rivale verfuegbar"),
+                      tr("Lute ou provoque NPCs na rua para criar rivais.", "Fight or provoke street NPCs to create rivals.",
+                         "Pelea o provoca NPCs para crear rivales.", "Combattez ou provoquez des PNJ.", "Kaempfe mit NPCs um Rivalen zu schaffen."),
+                      leonida::kColHonorBad, 3200, true);
+        }
         return;
     }
 
@@ -1758,135 +1083,192 @@ static void spawnRivalByCategory(int wantCategory, bool isAutomatic) {
     Ped spawned{};
     bool reusedLoadedNpc = false;
 
-    // Pool Organico: procura um NPC REAL ja carregado pelo jogo na area (nunca NPC de missao)
+    // Pool 100% Organico: vincula apenas NPC REAL da mesma categoria/faccao ja carregado na area
     if (nativeExists(0x8173B594DC070A03ull)) {
         struct { int count; int pad; Entity peds[24]; } nearBuf{};
         nearBuf.count = 24;
         PED::GET_PED_NEARBY_PEDS(me, reinterpret_cast<uint64_t>(&nearBuf), -1);
         int wantedNow = PLAYER::GET_PLAYER_WANTED_LEVEL(me);
         int foundN = (nearBuf.count > 0 && nearBuf.count <= 24) ? nearBuf.count : 24;
-        Ped fallbackStreet{};
         for (int i = 0; i < foundN; ++i) {
             Ped cand = nearBuf.peds[i];
-            if (!ENTITY::DOES_ENTITY_EXIST(cand) || cand == me || isPedDefeated(cand)) continue;
-            if (isMissionEntitySafe(cand) || findAllyByPed(cand) != nullptr) continue;
+            if (!cand.valid() || !ENTITY::DOES_ENTITY_EXIST(cand) || cand == me || isPedDefeated(cand)) continue;
+            if (isProtectedStoryPed(cand, curTerr, wantedNow) || findAllyByPed(cand) != nullptr) continue;
             uint64_t cmk = getEntityModel64(cand);
             int ccat = CAT_STREET, cterr = curTerr;
             std::string cfac;
-            classifyModel(cmk, false, wantedNow, curTerr, ccat, cterr, cfac);
-            if (ccat == r.category || (r.category == CAT_POLICE && cmk == r.modelKey)) {
+            classifyModel(cmk, isMissionEntitySafe(cand), wantedNow, curTerr, ccat, cterr, cfac);
+            if (ccat == r.category || (cmk != 0 && cmk == r.modelKey)) {
                 spawned = cand;
                 reusedLoadedNpc = true;
                 break;
             }
-            if (!ENTITY::DOES_ENTITY_EXIST(fallbackStreet) && ccat == CAT_STREET &&
-                (r.category == CAT_GANG || r.category == CAT_STREET)) {
-                fallbackStreet = cand;
-            }
-        }
-        if (!reusedLoadedNpc && isAutomatic && ENTITY::DOES_ENTITY_EXIST(fallbackStreet)) {
-            spawned = fallbackStreet;
-            reusedLoadedNpc = true;
         }
     }
 
-    // Emboscadas automaticas NUNCA criam inimigos do nada em telhados/spas: vinculam apenas NPC real carregado.
+    // Retorno automatico e 100% organico (ZERO CREATE_PED!)
     if (isAutomatic && !reusedLoadedNpc) {
         return;
     }
 
     clearActiveRival(false);
 
-    Vector3 at = ENTITY::DOES_ENTITY_EXIST(spawned) ? ENTITY::GET_ENTITY_COORDS(spawned, TRUE) : Vector3{};
-    float spawnHeading = 0.0f;
     if (!reusedLoadedNpc) {
-        findSmartSpawnCoord(me, isAutomatic, at, spawnHeading);
+        // Somente no submenu Sandbox / Simulador manual se nao houver NPC compativel perto
+        Vector3 at{};
+        float spawnHeading = 0.0f;
+        findSmartSpawnCoord(me, false, at, spawnHeading);
         uint64_t spawnModelKey = effectiveModelForRival(r);
         if (!spawnPed(spawnModelKey, at, spawnHeading, &spawned)) {
-            findSmartSpawnCoord(me, false, at, spawnHeading);
-            uint64_t fallback = (r.category == CAT_POLICE)     ? kModelCopMale
-                              : (r.category == CAT_SHOP)       ? kModelAmmuCity
-                              : (r.category == CAT_STREET)     ? kModelStreetCrimC
-                              : (r.category == CAT_ILLEGAL_OP) ? kModelKoltL
-                              : (r.category == CAT_MISSION)    ? kModelCsDirtyCop1
-                                                               : territoryBaseModel(curTerr);
+            uint64_t fallback = (r.category == CAT_POLICE) ? kModelCopMale : territoryBaseModel(curTerr);
             if (!spawnPed(fallback, at, spawnHeading, &spawned)) {
-                logLine("[NemesisMod] spawnPed recusado pelo jogo.");
-                if (!isAutomatic) pushNativePopup("LEONIDA NEMESIS", "Spawn indisponivel", "Tente em uma area aberta.", leonida::kColNemesisHostile, 3500);
+                pushToast("CONFIG",
+                          tr("Area sem espaco para spawn", "Spawn blocked here", "Spawn no disponible", "Spawn impossible ici", "Spawn hier nicht moeglich"),
+                          tr("Tente em uma rua aberta.", "Try on an open street.", "Prueba en una calle abierta.", "Essayez dans une rue ouverte.", "Versuche es auf offener Strasse."),
+                          leonida::kColNemesisHostile, 3000, true);
                 return;
             }
         }
     }
 
-    g_activeMaxHp = buffRivalPed(spawned, r);
-    giveWeapon(spawned, weaponForRank(r.category, r.rank));
-    if (nativeExists(0xF8453B7B0E991B7Bull)) {
-        TASK::TASK_COMBAT_PED(spawned, me, 0, 0, 16, 0);
-    }
-
-    int escortCount = (!isAutomatic && r.rank >= 4) ? 1 : 0;
-    uint64_t escortModel = (r.category == CAT_POLICE)     ? kModelCopBike
-                         : (r.category == CAT_SHOP)       ? kModelBouncerHigh
-                         : (r.category == CAT_STREET)     ? kModelStreetCrimC
-                         : (r.category == CAT_ILLEGAL_OP) ? kModelKoltG
-                         : (r.category == CAT_MISSION)    ? kModelCsDirtyCop2
-                                                          : territoryBaseModel(r.territory);
-    for (int e = 0; e < escortCount; ++e) {
-        float ox = (e == 0) ? -3.0f : 3.0f;
-        float oy = randFloat(-2.5f, 2.5f);
-        Vector3 ePos{};
-        snapToSafeGround(Vector3{at.x + ox, at.y + oy, at.z + 0.5f}, ePos);
-        Ped escort{};
-        if (spawnPed(escortModel, ePos, spawnHeading, &escort)) {
-            giveWeapon(escort, (r.category == CAT_POLICE) ? kWeaponPistol : kWeaponSmg);
-            if (nativeExists(0xF8453B7B0E991B7Bull)) {
-                TASK::TASK_COMBAT_PED(escort, me, 0, 0, 16, 0);
-            }
-            g_escortPeds.push_back(escort);
-        }
-    }
-
-    g_activeMarker = mapMarkerAddForEntity(spawned, VH_MARKER_OBJECTIVE);
-    g_activePed = spawned;
-    g_activeRivalIdx = idx;
-    g_activeFleeing = false;
     r.encounters += 1;
-
     ULONGLONG now = GetTickCount64();
     g_nextAmbushJitterMs = static_cast<ULONGLONG>(nextRand64() % 25000ull);
-    if (wantCategory == CAT_POLICE) g_lastPoliceAmbushMs = now;
-    else if (wantCategory == CAT_GANG) g_lastGangAmbushMs = now;
-    else if (wantCategory == CAT_ILLEGAL_OP || wantCategory == CAT_MISSION) g_lastOpAmbushMs = now;
+    if (r.category == CAT_POLICE) g_lastPoliceAmbushMs = now;
+    else if (r.category == CAT_GANG) g_lastGangAmbushMs = now;
+    else if (r.category == CAT_ILLEGAL_OP || r.category == CAT_MISSION) g_lastOpAmbushMs = now;
     else g_lastCivilAmbushMs = now;
 
-    corePushEvent(r.id, "rancor", "encontro_nemesis_iniciado");
-    coreSaveAll();
+    g_core.pushEvent(r, rankLabelLang(g_cfg.language, r.category, r.rank),
+                     "rancor", "Reencontro em " + std::string(territoryName(curTerr)));
+    engageActiveNemesisEncounter(idx, spawned, me, true);
+    requestSave(false);
+}
 
-    char msg[220];
-    std::snprintf(
-        msg, sizeof(msg),
-        "%s NEMESIS: %s (%s | %s)%s",
-        categoryLabel(r.category),
-        r.name.c_str(),
-        r.faction.c_str(),
-        temperamentLabel(r.temperament),
-        escortCount > 0 ? tr(" + ESCOLTA!", " + ESCORT!", " + ESCOLTA!", " + ESCORTE!", " + ESKORTE!") : "!"
-    );
-    pushNativePopup(r.category == CAT_POLICE ? "POLICIA NEMESIS" : "LEONIDA NEMESIS",
-                    r.name + " (" + r.faction + ")",
-                    std::string(temperamentLabel(r.temperament)) + (escortCount > 0 ? " + Escolta" : (reusedLoadedNpc ? " | NPC do mapa" : "")),
-                    r.category == CAT_POLICE ? leonida::kColPolice : leonida::kColNemesisHostile, 5000);
-    logLine((std::string("[NemesisMod] ") + msg).c_str());
+static bool promoteNearestLoadedNpcManual() {
+    Ped me = PLAYER::PLAYER_PED_ID();
+    if (!nativeExists(0x58807E9B3CC54789ull)) return false;
+    Vector3 pos = ENTITY::GET_ENTITY_COORDS(me, TRUE);
+    int terr = detectTerritoryFromCoords(pos);
+    int wanted = PLAYER::GET_PLAYER_WANTED_LEVEL(me);
+
+    Ped target{};
+    BOOL found = PED::GET_CLOSEST_PED(pos, 35.0f, TRUE, TRUE, reinterpret_cast<uint64_t>(&target), FALSE, TRUE, -1, 0);
+    if (!found || !ENTITY::DOES_ENTITY_EXIST(target) || target == me || isPedDefeated(target) || isProtectedStoryPed(target, terr, wanted)) {
+        pushToast("CONFIG",
+                  tr("Nenhum NPC valido por perto", "No valid NPC nearby", "Ningun NPC valido cerca", "Aucun PNJ valide proche", "Kein gueltiger NPC in der Naehe"),
+                  tr("Aproxime-se de um NPC fora de missao.", "Approach a non-mission NPC.", "Acercate a un NPC.", "Approchez d'un PNJ.", "Naehere dich einem NPC."),
+                  leonida::kColHonorBad, 2800, true);
+        return false;
+    }
+
+    clearActiveRival(false);
+    uint64_t mk = getEntityModel64(target);
+    int cat = CAT_STREET, rTerr = terr;
+    std::string facHint;
+    classifyModel(mk, isMissionEntitySafe(target), wanted, terr, cat, rTerr, facHint);
+
+    int idx = promoteOrCaptureWorldNpc(target, mk, cat, rTerr, facHint, "rancor", "Promovido ao vivo no mapa", false, CAUSE_NONE);
+    engageActiveNemesisEncounter(idx, target, me, false);
+    return true;
+}
+
+// ---- Escolha Moral no Nocaute (Poupar / Humilhar / Executar) ---------------
+
+static void resolveKnockoutChoice(int decision) {
+    // decision: 0 = Poupar (Y/LT+A), 1 = Humilhar (T/LT+X), 2 = Executado (morto no chao), 3 = Timeout (nocaute padrao)
+    if (!g_koChoice.active || g_koChoice.rivalIdx < 0 || g_koChoice.rivalIdx >= static_cast<int>(g_rivals.size())) {
+        g_koChoice = KnockoutChoiceState{};
+        return;
+    }
+    RivalProfile& r = g_rivals[g_koChoice.rivalIdx];
+    Ped downedPed   = g_koChoice.ped;
+    int curTerr     = detectTerritoryFromCoords(ENTITY::GET_ENTITY_COORDS(PLAYER::PLAYER_PED_ID(), TRUE));
+    g_koChoice      = KnockoutChoiceState{};
+
+    if (decision == 0) {
+        // POUPAR (+Honra, Divida de Honra, baixa calor local)
+        r.scars += 1;
+        r.revenge = clampInt(r.revenge - 20, 5, 100);
+        registerDefeatAdaptation(r, CAUSE_SPARED);
+        if (r.category == CAT_GANG && g_killsGangs[curTerr] > 0) --g_killsGangs[curTerr];
+        adjustHonor(+7, tr("Rival poupado com vida", "Spared downed rival", "Rival perdonado", "Rival epargne", "Rivalen verschont"));
+        g_core.pushEvent(r, rankLabelLang(g_cfg.language, r.category, r.rank),
+                         "poupado", "Poupado pelo jogador em " + std::string(territoryName(curTerr)));
+        pushNews("[POUPADO] " + r.name + " (" + r.faction + ") — " + territoryName(curTerr));
+        pushToast("POUPADO",
+                  r.name + " — " + tr("Vida Poupada", "Life Spared", "Vida Perdonada", "Vie Epargnee", "Leben Verschont"),
+                  tr("Ele nunca esquecera sua misericordia.", "They won't forget your mercy.", "No olvidara tu clemencia.", "Il n'oubliera pas votre pitie.", "Er wird deine Gnade nicht vergessen."),
+                  leonida::kColHonorGood, 3600, true);
+    } else if (decision == 1) {
+        // HUMILHAR (Rancor 100, Bounty 2x no proximo encontro, "O Humilhado")
+        r.scars += 1;
+        r.revenge = 100;
+        if (r.rank < 4) r.rank += 1;
+        registerDefeatAdaptation(r, CAUSE_HUMILIATED);
+        adjustHonor(-3, nullptr);
+        g_core.pushEvent(r, rankLabelLang(g_cfg.language, r.category, r.rank),
+                         "humilhado", "Humilhado na rua em " + std::string(territoryName(curTerr)));
+        pushNews("[HUMILHADO] " + r.name + " jurou vinganca mortal (Bounty $" + std::to_string(r.bountyDollars()) + ")");
+        char body[160];
+        std::snprintf(body, sizeof(body), "%s ($%d)!",
+                      tr("Rancor 100%%! Proxima recompensa dobrada", "Grudge 100%%! Next bounty doubled",
+                         "Rencor 100%%! Proxima recompensa doble", "Rancune 100%%! Prochaine prime doublee",
+                         "Groll 100%%! Naechstes Kopfgeld verdoppelt"),
+                      r.bountyDollars());
+        pushToast("HUMILHADO", r.name + " — " + dynamicTitleForRival(g_cfg.language, r), body, leonida::kColHonorBad, 4000, true);
+    } else if (decision == 2) {
+        // EXECUTADO (Morte permanente + Bonus Cash + Sucessao de Lideranca)
+        r.status = STATUS_DEAD;
+        r.lastCause = CAUSE_EXECUTED;
+        if (downedPed.valid() && ENTITY::DOES_ENTITY_EXIST(downedPed) && nativeExists(0x797B3E4A563769F1ull)) {
+            PED::SET_PED_MONEY(downedPed, r.bountyDollars() + 300 * r.rank);
+        }
+        incrementFactionKillCount(r.category, r.territory);
+        adjustHonor((r.category == CAT_POLICE || r.category == CAT_SHOP) ? -8 : -4,
+                    tr("Execucao a sangue frio", "Cold-blooded execution", "Ejecucion a sangre fria", "Execution de sang-froid", "Kaltbluetige Exekution"));
+        g_core.pushEvent(r, rankLabelLang(g_cfg.language, r.category, r.rank),
+                         "executado", "Executado definitivamente em " + std::string(territoryName(curTerr)));
+        pushNews("[EXECUTADO] " + r.name + " eliminado permanentemente em " + territoryName(curTerr));
+        triggerSuccessionIfLeader(r, true);
+    } else {
+        // TIMEOUT (Nocaute padrao: aprende Anti-Melee com escopeta!)
+        r.scars += 1;
+        r.revenge = clampInt(r.revenge + 16, 0, 100);
+        registerDefeatAdaptation(r, CAUSE_MELEE_KO);
+        adjustHonor(+3, nullptr);
+        g_core.pushEvent(r, rankLabelLang(g_cfg.language, r.category, r.rank),
+                         "nocaute", "Deixado inconsciente em " + std::string(territoryName(curTerr)));
+        pushNews("[NOCAUTE] " + r.name + " sobreviveu inconsciente em " + territoryName(curTerr));
+        pushToast("NOCAUTE",
+                  r.name + " — " + tr("Nocauteado", "Knocked Out", "Noqueado", "Assomme", "Ausgeknockt"),
+                  tr("Sobreviveu e vai se adaptar na proxima luta.", "Survived and will adapt next fight.",
+                     "Sobrevivio y se adaptara.", "A survecu et s'adaptera.", "Ueberlebte und passt seine Taktik an."),
+                  leonida::kColHonorGood, 3400, true);
+    }
+
+    if (r.category == CAT_ILLEGAL_OP) {
+        g_lastOpBossDefeatedMs = GetTickCount64();
+        g_lastOpBossPos = ENTITY::GET_ENTITY_COORDS(PLAYER::PLAYER_PED_ID(), TRUE);
+    }
+    clearActiveRival(false);
+    requestSave(false);
+}
+
+// ---- Provocacao (T / LT+X) & Amenizacao / Amizade (Y / LT+A) ---------------
+
+static ProvokedNpcState* findProvokedState(Ped p) {
+    for (auto& s : g_provokedNpcs) if (s.ped == p) return &s;
+    return nullptr;
 }
 
 static void pruneAndCoolProvokedNpcs(ULONGLONG now) {
     for (size_t i = 0; i < g_provokedNpcs.size(); ) {
         auto& s = g_provokedNpcs[i];
-        if (!ENTITY::DOES_ENTITY_EXIST(s.ped) || ENTITY::IS_ENTITY_DEAD(s.ped) || (now - s.lastTouchMs > 120000)) {
-            g_provokedNpcs.erase(g_provokedNpcs.begin() + i);
+        if (!s.ped.valid() || !ENTITY::DOES_ENTITY_EXIST(s.ped) || ENTITY::IS_ENTITY_DEAD(s.ped) || (now - s.lastTouchMs > 120000)) {
+            g_provokedNpcs.erase(g_provokedNpcs.begin() + static_cast<std::ptrdiff_t>(i));
             continue;
         }
-        // v1.0 Esfriamento natural suave (-8% a cada 5s)
         if (!s.turnedHostile && s.anger > 0 && (now - s.lastTouchMs >= 5000) && (now - s.lastDecayMs >= 5000)) {
             s.lastDecayMs = now;
             s.anger = (s.anger > 8) ? (s.anger - 8) : 0;
@@ -1894,150 +1276,157 @@ static void pruneAndCoolProvokedNpcs(ULONGLONG now) {
         ++i;
     }
     for (size_t i = 0; i < g_allies.size(); ) {
-        if (!ENTITY::DOES_ENTITY_EXIST(g_allies[i].ped) || ENTITY::IS_ENTITY_DEAD(g_allies[i].ped)) {
+        if (!g_allies[i].ped.valid() || !ENTITY::DOES_ENTITY_EXIST(g_allies[i].ped) || ENTITY::IS_ENTITY_DEAD(g_allies[i].ped)) {
             if (g_allies[i].markerId >= 0) mapMarkerRemove(g_allies[i].markerId);
-            g_allies.erase(g_allies.begin() + i);
+            g_allies.erase(g_allies.begin() + static_cast<std::ptrdiff_t>(i));
             continue;
         }
         ++i;
     }
 }
 
-static ProvokedNpcState* findProvokedState(Ped p) {
-    for (auto& s : g_provokedNpcs) {
-        if (s.ped == p) return &s;
-    }
-    return nullptr;
-}
-
 static void applyDefuseToPed(Ped target, Ped me, ULONGLONG now) {
-    if (!ENTITY::DOES_ENTITY_EXIST(target) || target == me || isPedDefeated(target)) return;
+    if (!target.valid() || !ENTITY::DOES_ENTITY_EXIST(target) || target == me || isPedDefeated(target)) return;
     if (isMissionEntitySafe(target)) return;
     pruneAndCoolProvokedNpcs(now);
 
-    // Se for o rival ativo (ja hostil), tenta acalmar reduzindo o rancor ate ele baixar a guarda
+    // 1. Acalmar rival ativo em combate
     if (g_activeRivalIdx >= 0 && g_activeRivalIdx < static_cast<int>(g_rivals.size()) && target == g_activePed) {
         RivalProfile& r = g_rivals[g_activeRivalIdx];
-        r.revenge = (r.revenge > 18) ? (r.revenge - 18) : 0;
+        r.revenge = (r.revenge > 22) ? (r.revenge - 22) : 0;
         if (r.revenge <= 20) {
-            if (nativeExists(0xE9500D321E10C3EDull)) {
-                TASK::CLEAR_PED_TASKS(target, TRUE, FALSE);
-            }
-            ProvokedNpcState* st = findProvokedState(target);
-            if (!st) {
-                if (g_provokedNpcs.size() >= 16) g_provokedNpcs.erase(g_provokedNpcs.begin());
-                g_provokedNpcs.push_back({target, 0, now, now, false, true});
-            } else {
-                st->anger = 0;
-                st->turnedHostile = false;
-                st->calmed = true;
-                st->lastTouchMs = now;
-            }
-            char msg[200];
-            std::snprintf(msg, sizeof(msg), tr(
-                "AMENIZADO: %s baixou a arma e ficou de boa com voce!",
-                "DEFUSED: %s stood down and is cool with you now!",
-                "CALMADO: %s bajo el arma y esta tranquilo contigo!",
-                "APAISE: %s a baisse son arme et s'est calme!",
-                "BESCHWICHTIGT: %s senkt die Waffe und ist entspannt!"
-            ), r.name.c_str());
-            pushNews(std::string(tr("[ACALMADO] ", "[DEFUSED] ", "[CALMADO] ", "[APAISE] ", "[BERUHIGT] ")) + r.name + " (" + r.faction + ")");
-            coreSaveAll();
+            if (nativeExists(0xE9500D321E10C3EDull)) TASK::CLEAR_PED_TASKS(target, TRUE, FALSE);
+            g_core.pushEvent(r, rankLabelLang(g_cfg.language, r.category, r.rank), "amenizado", "Conflito desarmado na conversa");
+            pushNews("[ACALMADO] " + r.name + " baixou a arma.");
+            pushToast("AMENIZANDO",
+                      r.name + " — " + tr("Conflito Amenizado!", "Conflict Defused!", "Conflicto Calmado!", "Conflit Apaise!", "Konflikt Entschärft!"),
+                      tr("Baixou a arma e recuou.", "Lowered weapon and backed off.", "Bajo el arma.", "A baisse son arme.", "Waffe gesenkt."),
+                      leonida::kColHonorGood, 3400, true);
             clearActiveRival(false);
-            showNotification(msg);
+            requestSave(false);
         } else {
-            char msg[190];
-            std::snprintf(msg, sizeof(msg), tr(
-                "Amenizando %s... (Rancor: %d — aperte Y de novo)",
-                "Defusing %s... (Grudge: %d — press Y again)",
-                "Calmando a %s... (Rencor: %d — pulsa Y otra vez)",
-                "Apaisement de %s... (Rancune: %d — appuyez sur Y)",
-                "Beruhige %s... (Groll: %d — Y erneut druecken)"
-            ), r.name.c_str(), r.revenge);
-            showNotification(msg);
+            char body[128];
+            std::snprintf(body, sizeof(body), "%s: %d%% — [%s / LT+A]",
+                          tr("Rancor restante", "Remaining grudge", "Rencor restante", "Rancune restante", "Rest-Groll"),
+                          r.revenge, vkKeyLabel(g_cfg.defuseKeyVk));
+            pushToast("AMENIZANDO",
+                      tr("Acalmando ", "Defusing ", "Calmando a ", "Apaisement de ", "Beruhige ") + r.name,
+                      body, leonida::kColHonorGood, 2400, true);
         }
         return;
+    }
+
+    // 2. Cancela denuncia policial pendente imediatamente se acalmar a testemunha!
+    bool stoppedCall = false;
+    for (size_t i = 0; i < g_pendingPoliceCalls.size(); ) {
+        if (g_pendingPoliceCalls[i].caller == target) {
+            g_pendingPoliceCalls.erase(g_pendingPoliceCalls.begin() + static_cast<std::ptrdiff_t>(i));
+            stoppedCall = true;
+        } else {
+            ++i;
+        }
+    }
+    if (stoppedCall) {
+        if (nativeExists(0xE9500D321E10C3EDull)) TASK::CLEAR_PED_TASKS(target, TRUE, FALSE);
+        adjustHonor(+2, nullptr);
+        pushToast("AMENIZANDO",
+                  tr("Ligacao Cancelada!", "911 Call Stopped!", "Llamada Cancelada!", "Appel Annule!", "Notruf Verhindert!"),
+                  tr("Voce acalmou a testemunha a tempo.", "You calmed the witness in time.", "Calmaste al testigo a tiempo.", "Temoin apaise a temps.", "Zeuge rechtzeitig beruhigt."),
+                  leonida::kColHonorGood, 3000, true);
     }
 
     ProvokedNpcState* st = findProvokedState(target);
     uint64_t tmk = getEntityModel64(target);
     int tcat = CAT_STREET, tterr = 0;
     std::string tfac;
-    classifyModel(tmk, isMissionEntitySafe(target), PLAYER::GET_PLAYER_WANTED_LEVEL(me), 0, tcat, tterr, tfac);
+    classifyModel(tmk, false, PLAYER::GET_PLAYER_WANTED_LEVEL(me), 0, tcat, tterr, tfac);
 
-    if (!st || st->anger == 0) {
-        if (!st) {
-            if (g_provokedNpcs.size() >= 16) g_provokedNpcs.erase(g_provokedNpcs.begin());
-            g_provokedNpcs.push_back({target, 0, now, now, false, true});
-        } else {
+    // 3. Se o NPC estava irritado, reduz a tensao com feedback imediato!
+    if (st && st->anger > 0) {
+        st->lastTouchMs = now;
+        st->anger = (st->anger > g_cfg.defuseStep) ? (st->anger - g_cfg.defuseStep) : 0;
+        if (st->anger == 0) {
             st->calmed = true;
-            st->lastTouchMs = now;
-        }
-        // v1.0 Amizade Seletiva: somente Policia e Lojistas podem virar Aliados
-        if (tcat == CAT_POLICE || tcat == CAT_SHOP) {
-            AllyNpc* ally = findAllyByPed(target);
-            if (!ally) {
-                if (g_allies.size() >= 10) {
-                    if (g_allies.front().markerId >= 0) mapMarkerRemove(g_allies.front().markerId);
-                    g_allies.erase(g_allies.begin());
-                }
-                g_allies.push_back(AllyNpc{target, tmk, tcat, 25, -1, 0});
-                ally = &g_allies.back();
-            } else {
-                ally->friendship = (ally->friendship + 25 > 100) ? 100 : (ally->friendship + 25);
-            }
-            if (ally->friendship >= 60 && ally->markerId < 0) {
-                ally->markerId = mapMarkerAddForEntity(target, VH_MARKER_FRIENDLY);
-                adjustHonor(+3, "Nova amizade feita");
-                pushNativePopup("ALIADO", tcat == CAT_POLICE ? "Policial Amigo!" : "Lojista Amigo!",
-                                "Vai te defender de agressores na rua (bolinha azul).",
-                                leonida::kColNemesisAlly, 4200, true);
-            } else {
-                char b[96];
-                std::snprintf(b, sizeof(b), "Amizade: %d%% (60%% para virar aliado)", ally->friendship);
-                pushNativePopup("AMIZADE", tcat == CAT_POLICE ? "Policial simpatico" : "Lojista simpatico", b,
-                                leonida::kColNemesisAlly, 2600, false);
-            }
+            st->turnedHostile = false;
+            if (nativeExists(0xE9500D321E10C3EDull)) TASK::CLEAR_PED_TASKS(target, TRUE, FALSE);
+            adjustHonor(+2, nullptr);
+            pushToast("AMENIZANDO",
+                      tr("NPC Acalmado", "NPC Calmed Down", "NPC Calmado", "PNJ Apaise", "NPC Beruhigt"),
+                      tr("A tensao zerou e ele ficou de boa.", "Tension dropped to zero.", "La tension bajo a cero.", "La tension est retombe.", "Spannung abgebaut."),
+                      leonida::kColHonorGood, 2500, true);
         } else {
-            adjustHonor(+1, nullptr);
-            pushNativePopup("INTERACAO", "NPC Amenizado", "Ficou de boa com voce.", leonida::kColHonorGood, 2400, false);
+            char body[120];
+            std::snprintf(body, sizeof(body), "%s (%d%%)", angerStageLabelLang(g_cfg.language, st->anger), st->anger);
+            pushToast("AMENIZANDO",
+                      tr("Acalmando NPC...", "Calming NPC...", "Calmando NPC...", "Apaisement...", "Beruhige NPC..."),
+                      body, leonida::kColHonorGood, 2200, true);
         }
         return;
     }
 
-    // Fase 2: Cancelar chamada policial pendente se o jogador acalmar o NPC a tempo
-    for (size_t i = 0; i < g_pendingPoliceCalls.size(); ) {
-        if (g_pendingPoliceCalls[i].caller == target) {
-            g_pendingPoliceCalls.erase(g_pendingPoliceCalls.begin() + i);
-            pushNativePopup("CHAMADA IMPEDIDA", "Denuncia cancelada!", "Voce acalmou o NPC antes da policia atender.",
-                            leonida::kColHonorGood, 3000, true);
-        } else {
-            ++i;
-        }
+    // 4. Amizade Seletiva (Policiais e Lojistas viram Aliados com bolinha azul em 2 cumprimentos!)
+    if (!st) {
+        if (g_provokedNpcs.size() >= 16) g_provokedNpcs.erase(g_provokedNpcs.begin());
+        g_provokedNpcs.push_back({target, 0, now, now, false, true});
+    } else {
+        st->calmed = true;
+        st->lastTouchMs = now;
     }
 
-    st->lastTouchMs = now;
-    st->anger = (st->anger > 25) ? (st->anger - 25) : 0;
-    if (st->anger == 0) {
-        st->calmed = true;
-        st->turnedHostile = false;
-        if (nativeExists(0xE9500D321E10C3EDull)) {
-            TASK::CLEAR_PED_TASKS(target, TRUE, FALSE);
+    if (tcat == CAT_POLICE || tcat == CAT_SHOP) {
+        AllyNpc* ally = findAllyByPed(target);
+        if (!ally) {
+            if (g_allies.size() >= 10) {
+                if (g_allies.front().markerId >= 0) mapMarkerRemove(g_allies.front().markerId);
+                g_allies.erase(g_allies.begin());
+            }
+            g_allies.push_back(AllyNpc{target, tmk, tcat, 30, -1, 0});
+            ally = &g_allies.back();
+        } else {
+            ally->friendship = clampInt(ally->friendship + 30, 0, 100);
         }
-        adjustHonor(+2, nullptr);
-        pushNativePopup("INTERACAO", "NPC Acalmado", "A tensao baixou e ele ficou de boa.", leonida::kColHonorGood, 2600, false);
-    } else {
-        char msg[140];
-        std::snprintf(msg, sizeof(msg), "%s (%d%%)", angerStageLabel(st->anger, st->calmed), st->anger);
-        pushNativePopup("AMENIZANDO", "Acalmando NPC...", msg, leonida::kColHonorGood, 2200, false);
+
+        // Cumprimentar lojista banido tambem desbloqueia a loja!
+        if (tcat == CAT_SHOP && isShopBannedModel(tmk) && ally->friendship >= 60) {
+            g_bannedShopModels.erase(std::remove(g_bannedShopModels.begin(), g_bannedShopModels.end(), tmk), g_bannedShopModels.end());
+            requestSave(false);
+        }
+
+        if (ally->friendship >= 60 && ally->markerId < 0) {
+            ally->markerId = mapMarkerAddForEntity(target, VH_MARKER_FRIENDLY);
+            adjustHonor(+4, tr("Novo aliado conquistado", "New ally befriended", "Nuevo aliado", "Nouvel allie", "Neuer Verbuendeter"));
+            pushToast("AMIZADE",
+                      tcat == CAT_POLICE
+                          ? tr("Policial Aliado!", "Police Ally!", "Policia Aliado!", "Policier Allie!", "Polizei-Verbuendeter!")
+                          : tr("Lojista Aliado!", "Shopkeeper Ally!", "Comerciante Aliado!", "Commercant Allie!", "Haendler-Verbuendeter!"),
+                      tr("Marcado em azul — vai te defender de agressores.", "Marked in blue — will defend you nearby.",
+                         "Marcado en azul — te defendera.", "Marque en bleu — vous defendra.", "Blau markiert — verteidigt dich."),
+                      leonida::kColNemesisAlly, 3800, true);
+        } else {
+            char body[120];
+            std::snprintf(body, sizeof(body), "%s: %d%% (60%% = %s)",
+                          tr("Simpatia", "Rapport", "Afinidad", "Sympathie", "Sympathie"),
+                          ally->friendship,
+                          tr("Aliado", "Ally", "Aliado", "Allie", "Verbuendeter"));
+            pushToast("AMIZADE",
+                      tcat == CAT_POLICE
+                          ? tr("Cumprimentou Policial", "Greeted Officer", "Saludaste al Policia", "Policier Salue", "Polizist Gegruesst")
+                          : tr("Cumprimentou Lojista", "Greeted Shopkeeper", "Saludaste al Comerciante", "Commercant Salue", "Haendler Gegruesst"),
+                      body, leonida::kColNemesisAlly, 2400, true);
+        }
+    } else if (!stoppedCall) {
+        adjustHonor(+1, nullptr);
+        pushToast("AMENIZANDO",
+                  tr("Cumprimento Amigavel", "Friendly Greeting", "Saludo Amistoso", "Salut Amical", "Freundlicher Gruss"),
+                  tr("NPC ficou tranquilo com voce.", "NPC is chill with you.", "El NPC esta tranquilo.", "Le PNJ est detendu.", "NPC ist entspannt."),
+                  leonida::kColHonorGood, 2000, true);
     }
 }
 
-static void applyProvocationToPed(Ped target, Ped me, int curTerr, int wanted, int deltaAnger, ULONGLONG now) {
-    if (!g_cfgProvokeEnabled) return;
-    if (!ENTITY::DOES_ENTITY_EXIST(target) || target == me || isPedDefeated(target)) return;
-    // Nunca provoca NPCs de missao/golpe da historia nem dentro de interiores/lojas
-    if (isMissionEntitySafe(target) || isPlayerInSafeInterior(me)) return;
+static void applyProvocationToPed(Ped target, Ped me, int curTerr, int wanted, int deltaAnger, ULONGLONG now, bool manualPress) {
+    if (!g_cfg.provokeEnabled) return;
+    if (!target.valid() || !ENTITY::DOES_ENTITY_EXIST(target) || target == me || isPedDefeated(target)) return;
+    if (isMissionEntitySafe(target) || isPlayerProtectedByInteriorOrMission(me)) return;
     if (g_activeRivalIdx >= 0 && target == g_activePed) return;
 
     pruneAndCoolProvokedNpcs(now);
@@ -2049,102 +1438,126 @@ static void applyProvocationToPed(Ped target, Ped me, int curTerr, int wanted, i
     }
     if (st->turnedHostile) return;
 
-    int prevAnger = st->anger;
-    st->calmed = false;
-    st->anger = (st->anger + deltaAnger > 100) ? 100 : (st->anger + deltaAnger);
+    int prevAnger   = st->anger;
+    st->calmed      = false;
+    st->anger       = clampInt(st->anger + deltaAnger, 0, 100);
     st->lastTouchMs = now;
     st->lastDecayMs = now;
 
-    // Fase nao-hostil: encara o jogador, mas NAO marca no mapa!
     if (st->anger < 100) {
-        if (st->anger >= 30 && nativeExists(0xEEACAC53A52DC2BFull)) {
+        if (st->anger >= 25 && nativeExists(0xEEACAC53A52DC2BFull)) {
             TASK::TASK_TURN_PED_TO_FACE_ENTITY(target, me, 3000, 0.0f, 0.0f, 0.0f);
         }
-        // Fase 3: Efeito Lenda Viva — NPCs comuns/gangues de baixo escalao fogem ao reconhecer sua infamia
-        if (g_cfgLivingLegend && deltaAnger >= 8 && prevAnger < 35 && st->anger >= 20 &&
+        // Efeito Lenda Viva: NPCs comuns podem entrar em panico ao reconhecer sua infamia
+        if (g_cfg.livingLegend && manualPress && prevAnger < 35 && st->anger >= 25 &&
             (g_killsGangs[curTerr] >= 4 || g_killsPolice >= 4 || g_honor <= -40)) {
             uint64_t lmk = getEntityModel64(target);
             int lcat = CAT_STREET, lterr = curTerr;
             std::string lfac;
-            classifyModel(lmk, isMissionEntitySafe(target), wanted, curTerr, lcat, lterr, lfac);
-            if ((lcat == CAT_STREET || lcat == CAT_GANG) && (nextRand64() % 100) < 55) {
+            classifyModel(lmk, false, wanted, curTerr, lcat, lterr, lfac);
+            if ((lcat == CAT_STREET || lcat == CAT_GANG) && (nextRand64() % 100) < 48) {
                 st->calmed = true;
                 st->anger = 0;
-                if (nativeExists(0x9202831602BAE8A5ull)) {
-                    TASK::TASK_FLEE_PED(target, me, 0, -1);
-                }
-                pushNativePopup("LENDA VIVA", "NPC te reconheceu e fugiu!",
-                                "Sua reputacao em Leonida causou panico.",
-                                leonida::kColHonorBad, 3200, true);
+                if (nativeExists(0x9202831602BAE8A5ull)) TASK::TASK_FLEE_PED(target, me, 0, -1);
+                pushToast("LENDA VIVA",
+                          tr("Lenda Viva: NPC Fugiu!", "Living Legend: NPC Fled!", "Leyenda Viva: NPC Huyo!", "Legende Vivante: Fuite!", "Lebende Legende: Flucht!"),
+                          tr("Sua reputacao em Leonida causou panico.", "Your infamy in Leonida caused panic.",
+                             "Tu reputacion causo panico.", "Votre reputation a seme la panique.", "Dein Ruf loeste Panik aus."),
+                          leonida::kColHonorBad, 3200, true);
                 return;
             }
         }
-        bool crossedAnnoyed = (prevAnger < 35 && st->anger >= 35);
-        bool crossedFurious = (prevAnger < 70 && st->anger >= 70);
-        if (crossedAnnoyed || crossedFurious) {
-            char msg[150];
-            std::snprintf(msg, sizeof(msg), "%s (%d%%) | Y / LT+A: Amenizar", angerStageLabel(st->anger), st->anger);
-            pushNativePopup("TENSAO", "NPC Provocado", msg, leonida::kColHonorBad, 2400, false);
+
+        // Feedback instantaneo in-place em TODO aperto manual de T/LT+X (ou cruzamento de estagio por mira)
+        bool crossedStage = (prevAnger < 30 && st->anger >= 30) || (prevAnger < 65 && st->anger >= 65);
+        if (manualPress || crossedStage) {
+            char body[140];
+            std::snprintf(body, sizeof(body), "%s: %d%% | [%s / LT+A] %s",
+                          angerStageLabelLang(g_cfg.language, st->anger), st->anger,
+                          vkKeyLabel(g_cfg.defuseKeyVk),
+                          tr("Acalmar", "Defuse", "Calmar", "Apaiser", "Beruhigen"));
+            pushToast("TENSAO",
+                      tr("Provocando NPC", "Provoking NPC", "Provocando NPC", "Provocation PNJ", "Provoziere NPC"),
+                      body, leonida::kColHonorBad, 2500, manualPress);
         }
         return;
     }
 
-    // Atingiu HOSTIL (100%)
+    // Atingiu 100% HOSTIL!
     st->turnedHostile = true;
     adjustHonor(-4, nullptr);
 
     uint64_t mk = getEntityModel64(target);
-    bool isMiss = isMissionEntitySafe(target);
-    int cat = CAT_STREET;
-    int rTerr = curTerr;
+    int cat = CAT_STREET, rTerr = curTerr;
     std::string facHint;
-    classifyModel(mk, isMiss, wanted, curTerr, cat, rTerr, facHint);
+    classifyModel(mk, false, wanted, curTerr, cat, rTerr, facHint);
 
-    // v1.0 Lojista hostil bloqueia compras
-    if (cat == CAT_SHOP) {
-        banShopModel(mk);
-    }
+    if (cat == CAT_SHOP) banShopModel(mk);
 
-    // Fase 2: Janela interrompivel (3.5s) para chamada policial em vez de 1 estrela instantanea
+    // Civis/Lojistas com medo chamam a VCPD com barra 3D interrompivel de 3.5s
     if ((cat == CAT_STREET || cat == CAT_SHOP) && (g_killsStreet >= 2 || g_killsShop >= 1 || g_honor <= -20)) {
-        if (nativeExists(0x9202831602BAE8A5ull)) {
-            TASK::TASK_FLEE_PED(target, me, 0, -1);
-        }
+        if (nativeExists(0x9202831602BAE8A5ull)) TASK::TASK_FLEE_PED(target, me, 0, -1);
         bool alreadyCalling = false;
-        for (const auto& pc : g_pendingPoliceCalls) {
-            if (pc.caller == target) { alreadyCalling = true; break; }
-        }
+        for (const auto& pc : g_pendingPoliceCalls) if (pc.caller == target) { alreadyCalling = true; break; }
         if (!alreadyCalling) {
             if (g_pendingPoliceCalls.size() >= 6) g_pendingPoliceCalls.erase(g_pendingPoliceCalls.begin());
-            g_pendingPoliceCalls.push_back(PendingPoliceCall{target, cat, facHint, now + static_cast<ULONGLONG>(g_cfgCallWindowMs)});
+            g_pendingPoliceCalls.push_back(PendingPoliceCall{
+                target, cat, facHint, now, now + static_cast<ULONGLONG>(g_cfg.callWindowMs)
+            });
         }
-        char callBody[140];
-        std::snprintf(callBody, sizeof(callBody), "Impeca ou acalme (Y) em %.1fs para evitar 1 Estrela!",
-                      static_cast<float>(g_cfgCallWindowMs) / 1000.0f);
-        pushNativePopup("LIGANDO P/ POLICIA", cat == CAT_SHOP ? "Lojista chamando a policia!" : "Civil chamando a policia!",
-                        callBody, leonida::kColPolice, static_cast<ULONGLONG>(g_cfgCallWindowMs), true);
+        char callBody[150];
+        std::snprintf(callBody, sizeof(callBody), "[%s / LT+A] %s %.1fs!",
+                      vkKeyLabel(g_cfg.defuseKeyVk),
+                      tr("Acalme ou impeca em", "Defuse or stop within", "Calma o impide en", "Apaisez ou stoppez en", "Stoppe den Anruf in"),
+                      static_cast<float>(g_cfg.callWindowMs) / 1000.0f);
+        pushToast("POLICIA",
+                  cat == CAT_SHOP
+                      ? tr("Lojista ligando p/ VCPD!", "Shopkeeper calling VCPD!", "Comerciante llamando a VCPD!", "Commercant appelle VCPD!", "Haendler ruft VCPD!")
+                      : tr("Civil ligando p/ VCPD!", "Civilian calling VCPD!", "Civil llamando a VCPD!", "Civil appelle VCPD!", "Zivilist ruft VCPD!"),
+                  callBody, leonida::kColPolice, static_cast<ULONGLONG>(g_cfg.callWindowMs), true);
         return;
     }
 
     clearActiveRival(false);
-    int idx = promoteOrCaptureWorldNpc(mk, cat, rTerr, facHint, "provocado_ate_hostil", false);
-    RivalProfile& r = g_rivals[idx];
+    int idx = promoteOrCaptureWorldNpc(target, mk, cat, rTerr, facHint, "rancor", "Provocado ate perder a paciencia", false, CAUSE_NONE);
+    engageActiveNemesisEncounter(idx, target, me, false);
+}
 
-    g_activeMaxHp = buffRivalPed(target, r);
-    giveWeapon(target, weaponForRank(r.category, r.rank));
-    if (nativeExists(0xF8453B7B0E991B7Bull)) {
-        TASK::TASK_COMBAT_PED(target, me, 0, 0, 16, 0);
+// ---- Controle Unificado (Xbox + DualSense via ViceHook getPadState) --------
+
+static void pollMergedGamepad(ULONGLONG now) {
+    VhPad pad{};
+    if (!leonida::readMergedPad(&pad)) {
+        g_prevPadButtons = 0;
+        return;
     }
-    g_activeMarker = mapMarkerAddForEntity(target, VH_MARKER_OBJECTIVE);
-    g_activePed = target;
-    g_activeRivalIdx = idx;
-    g_activeFleeing = false;
-    g_activeFarSinceMs = 0;
+    WORD cur = pad.buttons;
+    WORD justPressed = static_cast<WORD>(cur & ~g_prevPadButtons);
+    g_prevPadButtons = cur;
 
-    pushNews(std::string("[HOSTIL] ") + r.name + " (" + dynamicTitleForRival(r) + ")");
-    pushNativePopup("HOSTIL", r.name + " - " + dynamicTitleForRival(r), r.faction + " | Marcado no mapa",
-                    leonida::kColNemesisHostile, 4000, true);
-    logLine((std::string("[NemesisMod] HOSTIL: ") + r.name).c_str());
+    // Atalho universal no controle para abrir/fechar o Dossie: LB + D-Pad Baixo
+    if ((cur & leonida::kPadLB) && (justPressed & leonida::kPadDDown) && (now - g_lastPadNavMs >= 280)) {
+        g_lastPadNavMs = now;
+        g_menuOpen = !g_menuOpen;
+        g_menuView = VIEW_MAIN;
+        g_confirmReset = false;
+        return;
+    }
+
+    if (g_menuOpen) {
+        return; // Navegacao do menu e tratada via VK_GAMEPAD_* em onKey + fallback abaixo
+    }
+
+    // Interacoes fora do menu: LT + X (Provocar / Humilhar) e LT + A (Acalmar / Poupar)
+    if (pad.leftTrigger >= 60 && (now - g_lastPadActionMs >= 320)) {
+        if (justPressed & leonida::kPadX) {
+            g_pendingProvoke = true;
+            g_lastPadActionMs = now;
+        } else if (justPressed & leonida::kPadA) {
+            g_pendingDefuse = true;
+            g_lastPadActionMs = now;
+        }
+    }
 }
 
 static Entity getPlayerAimedPed(Ped me) {
@@ -2156,54 +1569,56 @@ static Entity getPlayerAimedPed(Ped me) {
     if (!hasTarget && nativeExists(0x6637598F5199C222ull)) {
         hasTarget = PLAYER::GET_PLAYER_TARGET_ENTITY(0, reinterpret_cast<uint64_t>(&aimed));
     }
-    if (!hasTarget || !ENTITY::DOES_ENTITY_EXIST(aimed) || aimed == me) return Entity{};
+    if (!hasTarget || !aimed.valid() || !ENTITY::DOES_ENTITY_EXIST(aimed) || aimed == me) return Entity{};
     if (nativeExists(0xD225B15A307E896Eull) && !ENTITY::IS_ENTITY_A_PED(aimed)) return Entity{};
     if (ENTITY::IS_ENTITY_DEAD(aimed)) return Entity{};
     return aimed;
 }
 
 static Ped resolveInteractionTarget(Ped me, const Vector3& myPos, Entity aimed) {
-    if (ENTITY::DOES_ENTITY_EXIST(aimed)) return aimed;
+    if (aimed.valid() && ENTITY::DOES_ENTITY_EXIST(aimed)) return aimed;
     if (nativeExists(0x58807E9B3CC54789ull)) {
         Ped nearest{};
-        BOOL found = PED::GET_CLOSEST_PED(myPos, 10.0f, TRUE, TRUE,
-                                          reinterpret_cast<uint64_t>(&nearest),
-                                          FALSE, TRUE, -1, 0);
-        if (found && ENTITY::DOES_ENTITY_EXIST(nearest) && nearest != me && !ENTITY::IS_ENTITY_DEAD(nearest)) {
+        BOOL found = PED::GET_CLOSEST_PED(myPos, 11.0f, TRUE, TRUE, reinterpret_cast<uint64_t>(&nearest), FALSE, TRUE, -1, 0);
+        if (found && nearest.valid() && ENTITY::DOES_ENTITY_EXIST(nearest) && nearest != me && !ENTITY::IS_ENTITY_DEAD(nearest)) {
             return nearest;
         }
     }
     return Ped{};
 }
 
-// Fase 2: Chamada policial interrompivel (janela de g_cfgCallWindowMs)
+// ---- Ticks de Simulacao de Mundo -------------------------------------------
+
 static void tickPendingPoliceCalls(Ped me, int wanted, ULONGLONG now) {
-    if (g_pendingPoliceCalls.empty()) return;
     for (size_t i = 0; i < g_pendingPoliceCalls.size(); ) {
         const PendingPoliceCall& pc = g_pendingPoliceCalls[i];
-        if (!ENTITY::DOES_ENTITY_EXIST(pc.caller) || isPedDefeated(pc.caller)) {
-            pushNativePopup("CHAMADA IMPEDIDA", "Denuncia silenciada!",
-                            "Voce impediu a ligacao antes da policia atender.",
-                            leonida::kColHonorGood, 2800, true);
-            g_pendingPoliceCalls.erase(g_pendingPoliceCalls.begin() + i);
+        if (!pc.caller.valid() || !ENTITY::DOES_ENTITY_EXIST(pc.caller) || isPedDefeated(pc.caller)) {
+            pushToast("POLICIA",
+                      tr("Denuncia Impedida!", "911 Call Silenced!", "Denuncia Impedida!", "Appel Stoppe!", "Notruf Gestoppt!"),
+                      tr("A testemunha nao completou a chamada.", "Witness failed to finish the call.",
+                         "El testigo no completo la llamada.", "Le temoin n'a pas fini l'appel.", "Zeuge konnte nicht anrufen."),
+                      leonida::kColHonorGood, 2600, true);
+            g_pendingPoliceCalls.erase(g_pendingPoliceCalls.begin() + static_cast<std::ptrdiff_t>(i));
             continue;
         }
         if (now >= pc.triggerAtMs) {
             if (wanted < 1 && nativeExists(0x88C97E5E37D82C5Full)) {
                 PLAYER::VI_RAISE_PLAYER_WANTED_LEVEL(me, 1);
             }
-            pushNativePopup("POLICIA ACIONADA", pc.category == CAT_SHOP ? "Lojista chamou a policia!" : "Civil chamou a policia!",
-                            pc.category == CAT_SHOP ? "1 Estrela | Compras bloqueadas nesta loja." : "1 Estrela | Denuncia concluida.",
-                            leonida::kColPolice, 4000, true);
-            pushNews(std::string("[DENUNCIA] ") + pc.facHint + " ligou para a policia (1 estrela)");
-            g_pendingPoliceCalls.erase(g_pendingPoliceCalls.begin() + i);
+            pushToast("POLICIA",
+                      tr("VCPD Acionada (1 Estrela)", "VCPD Dispatched (1 Star)", "VCPD Alertada (1 Estrella)", "VCPD Alerte (1 Etoile)", "VCPD Alarmiert (1 Stern)"),
+                      pc.category == CAT_SHOP
+                          ? tr("Denuncia concluida e loja bloqueada.", "Call completed & shop locked.", "Tienda bloqueada.", "Boutique bloquee.", "Laden gesperrt.")
+                          : tr("Patrulhas na area.", "Patrols alerted nearby.", "Patrullas en camino.", "Patrouilles proches.", "Streifen alarmiert."),
+                      leonida::kColPolice, 3800, true);
+            pushNews("[VCPD] Denuncia concluida por " + pc.facHint + " (1 estrela)");
+            g_pendingPoliceCalls.erase(g_pendingPoliceCalls.begin() + static_cast<std::ptrdiff_t>(i));
             continue;
         }
         ++i;
     }
 }
 
-// Fase 2: Esquecimento Gradual / Memory Decay ligado ao relogio do jogo
 static void tickMemoryDecay(ULONGLONG now) {
     int elapsedHours = 0;
     bool hasClock = nativeExists(0x3ABB7F5A20D02869ull) && nativeExists(0x3D4E6E6637D30DF7ull);
@@ -2218,25 +1633,24 @@ static void tickMemoryDecay(ULONGLONG now) {
         }
         int diff = curTotal - g_lastDecayClockHours;
         if (diff < 0) diff += 30 * 24;
-        if (diff >= g_cfgMemoryDecayHours) {
+        if (diff >= g_cfg.memoryDecayHours) {
             elapsedHours = diff;
             g_lastDecayClockHours = curTotal;
             g_lastDecayRealMs = now;
         }
     }
-    // Fallback por tempo real se o relogio nao avancar (1h in-game ~ 2 min reais)
-    ULONGLONG fallbackMs = static_cast<ULONGLONG>(g_cfgMemoryDecayHours) * 120000ULL;
+    ULONGLONG fallbackMs = static_cast<ULONGLONG>(g_cfg.memoryDecayHours) * 120000ULL;
     if (elapsedHours == 0 && g_lastDecayRealMs > 0 && (now - g_lastDecayRealMs >= fallbackMs)) {
-        elapsedHours = g_cfgMemoryDecayHours;
+        elapsedHours = g_cfg.memoryDecayHours;
         g_lastDecayRealMs = now;
     }
     if (elapsedHours <= 0) return;
 
     bool changed = false;
     for (size_t i = 0; i < g_rivals.size(); ++i) {
-        if (static_cast<int>(i) == g_activeRivalIdx) continue;
+        if (static_cast<int>(i) == g_activeRivalIdx || g_rivals[i].status == STATUS_DEAD) continue;
         if (g_rivals[i].revenge > 10) {
-            g_rivals[i].revenge = (g_rivals[i].revenge - 8 < 10) ? 10 : (g_rivals[i].revenge - 8);
+            g_rivals[i].revenge = std::max(10, g_rivals[i].revenge - 8);
             changed = true;
         }
     }
@@ -2245,24 +1659,20 @@ static void tickMemoryDecay(ULONGLONG now) {
     if (g_killsStreet > 0)    { --g_killsStreet; changed = true; }
     if (g_killsIllegalOp > 0) { --g_killsIllegalOp; changed = true; }
     if (g_killsMission > 0)   { --g_killsMission; changed = true; }
-    for (int t = 0; t < 5; ++t) {
-        if (g_killsGangs[t] > 0) { --g_killsGangs[t]; changed = true; }
-    }
+    for (int t = 0; t < 5; ++t) if (g_killsGangs[t] > 0) { --g_killsGangs[t]; changed = true; }
     if (!g_bannedShopModels.empty()) {
         g_bannedShopModels.erase(g_bannedShopModels.begin());
-        saveHonorFile();
         changed = true;
     }
-    if (changed) {
-        coreSaveAll();
-        logLine("[NemesisMod] Memory Decay aplicado: rancores e tensao de faccoes esfriaram.");
-    }
+    g_core.applyDecay();
+    if (changed) requestSave(false);
 }
 
-// Fase 3: Tregua / Redencao (esfria faccoes, limpa bloqueios de lojas e baixa rancor)
 static void performTruceAndRedemption() {
     for (auto& r : g_rivals) {
-        r.revenge = (r.revenge - 30 < 10) ? 10 : (r.revenge - 30);
+        if (r.status == STATUS_DEAD) continue;
+        r.revenge = std::max(10, r.revenge - 35);
+        if (r.status == STATUS_HUNTED) r.status = STATUS_ACTIVE;
     }
     g_killsPolice /= 2;
     g_killsShop /= 2;
@@ -2272,14 +1682,18 @@ static void performTruceAndRedemption() {
     for (int t = 0; t < 5; ++t) g_killsGangs[t] /= 2;
     g_bannedShopModels.clear();
     g_pendingPoliceCalls.clear();
-    if (g_honor < 0) adjustHonor(+10, nullptr);
-    saveHonorFile();
-    coreSaveAll(true);
-    pushNews(tr("[TREGUA] Tensao com faccoes e lojas esfriada.", "[TRUCE] Faction & shop heat cooled down.",
-                "[TREGUA] Tension con bandas y tiendas calmada.", "[TREVE] Tensions apaisees.", "[WAFFENRUHE] Spannung abgebaut."));
-    pushNativePopup("TREGUA / REDENCAO", "Faccoes esfriadas e lojas liberadas!",
-                    "Rancor reduzido e bloqueios de lojas removidos.",
-                    leonida::kColHonorGood, 3600, true);
+    if (g_honor < 0) adjustHonor(+12, nullptr);
+    requestSave(true);
+    pushNews(tr("[TREGUA] Tensao com faccoes reduzida e lojas desbloqueadas.",
+                "[TRUCE] Faction heat cooled & shops unlocked.",
+                "[TREGUA] Tension calmada y tiendas desbloqueadas.",
+                "[TREVE] Tensions apaisees & boutiques debloquees.",
+                "[WAFFENRUHE] Spannung gesenkt & Laeden entsperrt."));
+    pushToast("TREGUA",
+              tr("Tregua Geral Concluida", "General Truce Declared", "Tregua General", "Treve Generale", "Allgemeine Waffenruhe"),
+              tr("Faccoes esfriadas e todas as lojas liberadas.", "Factions cooled & all shops unlocked.",
+                 "Bandas calmadas y tiendas abiertas.", "Factions apaisees & magasins ouverts.", "Fraktionen beruhigt & Laeden offen."),
+              leonida::kColHonorGood, 3600, true);
 }
 
 static void monitorWorldAndNemesis() {
@@ -2289,59 +1703,87 @@ static void monitorWorldAndNemesis() {
     Vector3 myPos = ENTITY::GET_ENTITY_COORDS(me, TRUE);
     int curTerr = detectTerritoryFromCoords(myPos);
     ULONGLONG now = GetTickCount64();
-    bool inInterior = isPlayerInSafeInterior(me);
+    bool protectedCtx = isPlayerProtectedByInteriorOrMission(me);
 
-    // Tick leve (60+ FPS): chamadas policiais interrompiveis, input T/Y e bloqueio de loja
+    // Tick 60fps: controle, janela de nocaute, chamadas 911, bloqueio de loja e debounce de save
+    pollMergedGamepad(now);
     tickPendingPoliceCalls(me, wanted, now);
+    tickDebouncedSave(now);
 
-    // 0. Interacao com NPC: Provocar/Ameacar (T ou LT+X), Amenizar (Y ou LT+A) ou mirar continuamente (lento)
+    // 0a. Janela de Escolha Moral no Nocaute (Poupar Y / Humilhar T / Executar com tiro)
+    if (g_koChoice.active) {
+        if (!g_koChoice.ped.valid() || !ENTITY::DOES_ENTITY_EXIST(g_koChoice.ped)) {
+            resolveKnockoutChoice(3);
+        } else if (ENTITY::IS_ENTITY_DEAD(g_koChoice.ped) != FALSE) {
+            g_pendingProvoke = false;
+            g_pendingDefuse  = false;
+            resolveKnockoutChoice(2); // Executado!
+        } else if (g_pendingDefuse) {
+            g_pendingDefuse = false;
+            resolveKnockoutChoice(0); // Poupado!
+        } else if (g_pendingProvoke) {
+            g_pendingProvoke = false;
+            resolveKnockoutChoice(1); // Humilhado!
+        } else if (now >= g_koChoice.expiresAtMs) {
+            resolveKnockoutChoice(3); // Nocaute padrao
+        }
+        return;
+    }
+
+    // 0b. Interacao T / Y ou mira prolongada
     if (!playerDead && !g_menuOpen) {
-        pollGamepadInteractions(now);
         Entity aimed = getPlayerAimedPed(me);
         if (g_pendingDefuse) {
             g_pendingDefuse = false;
             g_lastAimProvokeMs = now;
             Ped target = resolveInteractionTarget(me, myPos, aimed);
-            if (ENTITY::DOES_ENTITY_EXIST(target)) {
-                applyDefuseToPed(target, me, now);
-            }
+            if (target.valid()) applyDefuseToPed(target, me, now);
         } else if (g_pendingProvoke) {
             g_pendingProvoke = false;
-            if (g_cfgProvokeEnabled && !inInterior && (now - g_lastManualProvokeMs >= 1200)) {
+            if (g_cfg.provokeEnabled && !protectedCtx && (now - g_lastManualProvokeMs >= 700)) {
                 g_lastManualProvokeMs = now;
                 Ped target = resolveInteractionTarget(me, myPos, aimed);
-                if (ENTITY::DOES_ENTITY_EXIST(target) && !isMissionEntitySafe(target)) {
-                    applyProvocationToPed(target, me, curTerr, wanted, 8, now);
+                if (target.valid() && !isMissionEntitySafe(target)) {
+                    applyProvocationToPed(target, me, curTerr, wanted, g_cfg.provokeStep, now, true);
                 }
             }
-        } else if (g_cfgProvokeEnabled && !inInterior && ENTITY::DOES_ENTITY_EXIST(aimed) &&
-                   !isMissionEntitySafe(aimed) && (now - g_lastAimProvokeMs >= 6500)) {
+        } else if (g_cfg.provokeEnabled && !protectedCtx && aimed.valid() &&
+                   !isMissionEntitySafe(aimed) && (now - g_lastAimProvokeMs >= 3200)) {
             g_lastAimProvokeMs = now;
-            applyProvocationToPed(aimed, me, curTerr, wanted, 2, now);
+            applyProvocationToPed(aimed, me, curTerr, wanted, 8, now, false);
         }
     }
 
-    // 0b. Lojista hostil perto (<= 4.5m): bloqueia E/F a cada frame para impedir compra
+    // 0c. Lojista banido proximo (<= 4.5m) recusa atendimento
     if (!playerDead && !g_bannedShopModels.empty() && nativeExists(0x58807E9B3CC54789ull)) {
         Ped nearShop{};
         if (PED::GET_CLOSEST_PED(myPos, 4.5f, TRUE, TRUE, reinterpret_cast<uint64_t>(&nearShop), FALSE, TRUE, -1, 0) &&
-            ENTITY::DOES_ENTITY_EXIST(nearShop) && !ENTITY::IS_ENTITY_DEAD(nearShop)) {
+            nearShop.valid() && ENTITY::DOES_ENTITY_EXIST(nearShop) && !ENTITY::IS_ENTITY_DEAD(nearShop)) {
             if (isShopBannedModel(getEntityModel64(nearShop))) {
                 blockGameKey(0x45); // E
                 blockGameKey(0x46); // F
                 blockGameInput(VH_BLOCK_PAD_NAV);
                 if (now - g_lastShopBanWarnMs > 4500) {
                     g_lastShopBanWarnMs = now;
-                    pushNativePopup("LOJA BLOQUEADA", "Lojista recusou atendimento!",
-                                    "Voce foi hostil demais aqui. Use Y / LT+A ou Tregua (F8).",
-                                    leonida::kColNemesisHostile, 3600, true);
+                    char body[140];
+                    std::snprintf(body, sizeof(body), "[%s / LT+A] %s",
+                                  vkKeyLabel(g_cfg.defuseKeyVk),
+                                  tr("Cumprimente p/ fazer as pazes ou use Tregua (F8).",
+                                     "Greet to make peace or use Truce (F8).",
+                                     "Saluda para hacer las paces o usa Tregua (F8).",
+                                     "Saluez pour faire la paix ou Treve (F8).",
+                                     "Gruesse fuer Frieden oder Waffenruhe (F8)."));
+                    pushToast("LOJA",
+                              tr("Lojista recusou atendimento!", "Shopkeeper refused service!",
+                                 "Comerciante rechazo atenderte!", "Service refuse!", "Bedienung verweigert!"),
+                              body, leonida::kColNemesisHostile, 3600, true);
                 }
             }
         }
     }
 
-    // Fase 1: Desacoplamento de FPS — logica pesada de mundo roda a cada g_cfgLogicTickMs (padrao 350ms)
-    if (now - g_lastLogicTickMs < static_cast<ULONGLONG>(g_cfgLogicTickMs)) {
+    // Tick desacoplado de mundo (padrao 350ms)
+    if (now - g_lastLogicTickMs < static_cast<ULONGLONG>(g_cfg.logicTickMs)) {
         return;
     }
     g_lastLogicTickMs = now;
@@ -2349,10 +1791,8 @@ static void monitorWorldAndNemesis() {
     pruneAndCoolProvokedNpcs(now);
     tickMemoryDecay(now);
 
-    // 0c. Defesa automatica de Aliados + Policia vinculada (wanted + 1)
+    // 0d. Defesa automatica de Aliados + Escala Policial em perseguicao
     if (!playerDead) {
-
-        // Policiais e Lojistas Amigos defendem o jogador de agressores na rua (<= 45m)
         if (!g_allies.empty() && (now - g_lastAllyAssistScanMs >= 1200) && nativeExists(0x8173B594DC070A03ull)) {
             g_lastAllyAssistScanMs = now;
             struct { int count; int pad; Entity peds[24]; } nb{};
@@ -2362,14 +1802,14 @@ static void monitorWorldAndNemesis() {
             Ped aggressor{};
             for (int i = 0; i < n; ++i) {
                 Ped p = nb.peds[i];
-                if (!ENTITY::DOES_ENTITY_EXIST(p) || p == me || ENTITY::IS_ENTITY_DEAD(p)) continue;
+                if (!p.valid() || !ENTITY::DOES_ENTITY_EXIST(p) || p == me || ENTITY::IS_ENTITY_DEAD(p)) continue;
                 if (findAllyByPed(p) != nullptr) continue;
                 if (nativeExists(0x9959D871B7A60E03ull) && PED::IS_PED_IN_COMBAT(p, me)) {
                     aggressor = p;
                     break;
                 }
             }
-            if (ENTITY::DOES_ENTITY_EXIST(aggressor)) {
+            if (aggressor.valid()) {
                 for (auto& a : g_allies) {
                     if (a.friendship < 60 || (now - a.lastAssistMs < 6000)) continue;
                     Vector3 ap = ENTITY::GET_ENTITY_COORDS(a.ped, TRUE);
@@ -2377,31 +1817,32 @@ static void monitorWorldAndNemesis() {
                     if (dx * dx + dy * dy <= 45.0f * 45.0f) {
                         a.lastAssistMs = now;
                         giveWeapon(a.ped, (a.category == CAT_POLICE) ? kWeaponPistol : kWeaponShotgun);
-                        if (nativeExists(0xF8453B7B0E991B7Bull)) {
-                            TASK::TASK_COMBAT_PED(a.ped, aggressor, 0, 0, 16, 0);
-                        }
-                        pushNativePopup("ALIADO EM ACAO", a.category == CAT_POLICE ? "Policial amigo te defendeu!" : "Lojista amigo te defendeu!",
-                                        "Atacando o agressor proximo.", leonida::kColNemesisAlly, 3400);
+                        if (nativeExists(0xF8453B7B0E991B7Bull)) TASK::TASK_COMBAT_PED(a.ped, aggressor, 0, 0, 16, 0);
+                        pushToast("ALIADO",
+                                  a.category == CAT_POLICE
+                                      ? tr("Policial aliado te defendeu!", "Police ally defended you!", "Policia aliado te defendio!", "Policier allie vous defend!", "Polizei-Verbuendeter hilft!")
+                                      : tr("Lojista aliado te defendeu!", "Shop ally defended you!", "Comerciante aliado te defendio!", "Commercant allie vous defend!", "Haendler-Verbuendeter hilft!"),
+                                  tr("Entrou no combate ao seu lado.", "Engaged nearby attacker.", "Ataco al agresor.", "Attaque l'agresseur.", "Greift Angreifer an."),
+                                  leonida::kColNemesisAlly, 3200, true);
                     }
                 }
             }
         }
 
-        // Escala Policial por Nivel de Procurado: 1*=2, 2*=3, 3*=4... (wanted + 1 policiais vinculados)
         if (wanted >= 1 && (now - g_lastPoliceLinkScanMs >= 2500)) {
             g_lastPoliceLinkScanMs = now;
             int maxLinked = wanted + 1;
             for (size_t i = 0; i < g_linkedChaseCops.size(); ) {
                 Ped cp = g_linkedChaseCops[i];
-                if (!ENTITY::DOES_ENTITY_EXIST(cp)) {
-                    g_linkedChaseCops.erase(g_linkedChaseCops.begin() + i);
+                if (!cp.valid() || !ENTITY::DOES_ENTITY_EXIST(cp)) {
+                    g_linkedChaseCops.erase(g_linkedChaseCops.begin() + static_cast<std::ptrdiff_t>(i));
                     continue;
                 }
                 if (isPedDefeated(cp)) {
                     bool ko = isPedKnockedOut(cp);
                     g_killsPolice += 1;
                     adjustHonor(ko ? -2 : -6, nullptr);
-                    g_linkedChaseCops.erase(g_linkedChaseCops.begin() + i);
+                    g_linkedChaseCops.erase(g_linkedChaseCops.begin() + static_cast<std::ptrdiff_t>(i));
                     continue;
                 }
                 ++i;
@@ -2413,9 +1854,9 @@ static void monitorWorldAndNemesis() {
                 int n = (nb.count > 0 && nb.count <= 24) ? nb.count : 24;
                 for (int i = 0; i < n && static_cast<int>(g_linkedChaseCops.size()) < maxLinked; ++i) {
                     Ped p = nb.peds[i];
-                    if (!ENTITY::DOES_ENTITY_EXIST(p) || p == me || ENTITY::IS_ENTITY_DEAD(p)) continue;
+                    if (!p.valid() || !ENTITY::DOES_ENTITY_EXIST(p) || p == me || ENTITY::IS_ENTITY_DEAD(p)) continue;
                     bool already = false;
-                    for (Ped existing : g_linkedChaseCops) { if (existing == p) { already = true; break; } }
+                    for (Ped ex : g_linkedChaseCops) if (ex == p) { already = true; break; }
                     if (already || findAllyByPed(p) != nullptr) continue;
                     uint64_t mk = getEntityModel64(p);
                     int ccat = CAT_STREET, cterr = curTerr;
@@ -2423,9 +1864,7 @@ static void monitorWorldAndNemesis() {
                     classifyModel(mk, false, wanted, curTerr, ccat, cterr, cfac);
                     if (ccat == CAT_POLICE) {
                         g_linkedChaseCops.push_back(p);
-                        if (nativeExists(0xF8453B7B0E991B7Bull)) {
-                            TASK::TASK_COMBAT_PED(p, me, 0, 0, 16, 0);
-                        }
+                        if (nativeExists(0xF8453B7B0E991B7Bull)) TASK::TASK_COMBAT_PED(p, me, 0, 0, 16, 0);
                     }
                 }
             }
@@ -2434,283 +1873,384 @@ static void monitorWorldAndNemesis() {
         }
     }
 
-    // 1. Jogador morreu
+    // 1. Jogador derrubado -> Rival sobe de patente e ganha traco Implacavel!
     if (playerDead && !g_playerWasDead) {
         g_playerWasDead = true;
         if (g_activeRivalIdx >= 0 && g_activeRivalIdx < static_cast<int>(g_rivals.size())) {
             RivalProfile& r = g_rivals[g_activeRivalIdx];
-            r.rank = (r.rank < 4) ? (r.rank + 1) : 4;
+            r.rank = clampInt(r.rank + 1, 1, 4);
             r.killsOnPlayer += 1;
-            r.revenge = (r.revenge + 25 > 100) ? 100 : (r.revenge + 25);
-            r.weaponKey = weaponForRank(r.category, r.rank);
-            corePushEvent(r.id, "rancor", "eliminou_jogador_e_promovido");
-            pushNews(std::string(tr("[DERROTA] ", "[DEFEATED] ", "[DERROTA] ", "[DEFAITE] ", "[NIEDERLAGE] ")) + r.name + " -> " + rankLabel(r.category, r.rank));
-            coreSaveAll();
-
-            char msg[200];
-            std::snprintf(msg, sizeof(msg), tr(
-                "NEMESIS: %s te derrubou e subiu para %s!",
-                "NEMESIS: %s took you down and became %s!",
-                "NEMESIS: %s te derribo y subio a %s!",
-                "NEMESIS: %s vous a abattu et devient %s!",
-                "NEMESIS: %s besiegte dich und wurde %s!"
-            ), r.name.c_str(), rankLabel(r.category, r.rank));
-            showNotification(msg);
+            r.revenge = clampInt(r.revenge + 25, 0, 100);
+            registerDefeatAdaptation(r, CAUSE_KILLED_PLAYER);
+            g_core.pushEvent(r, rankLabelLang(g_cfg.language, r.category, r.rank),
+                             "matou_jogador", "Derrubou o jogador em " + std::string(territoryName(curTerr)));
+            pushNews("[DERROTA] " + r.name + " subiu para " + rankLabelLang(g_cfg.language, r.category, r.rank));
+            pushToast("DERROTA",
+                      r.name + " — " + dynamicTitleForRival(g_cfg.language, r),
+                      std::string(tr("Subiu para ", "Promoted to ", "Subio a ", "Promu ", "Befoerdert zu ")) +
+                          rankLabelLang(g_cfg.language, r.category, r.rank) + "!",
+                      leonida::kColNemesisHostile, 4200, true);
             clearActiveRival(false);
+            requestSave(true);
         } else if (nativeExists(0x147B8D736C3749B2ull)) {
             Entity killer = PED::GET_PED_SOURCE_OF_DEATH(me);
-            if (ENTITY::DOES_ENTITY_EXIST(killer) && killer != me) {
-                uint64_t killerModel = getEntityModel64(killer);
-                bool isMiss = isMissionEntitySafe(killer);
-                int cat = CAT_STREET;
-                int rTerr = curTerr;
+            if (killer.valid() && ENTITY::DOES_ENTITY_EXIST(killer) && killer != me && !isProtectedStoryPed(killer, curTerr, wanted)) {
+                uint64_t km = getEntityModel64(killer);
+                int cat = CAT_STREET, rTerr = curTerr;
                 std::string facHint;
-                classifyModel(killerModel, isMiss, wanted, curTerr, cat, rTerr, facHint);
-                int idx = promoteOrCaptureWorldNpc(killerModel, cat, rTerr, facHint, "npc_mundo_eliminou_jogador", true);
+                classifyModel(km, isMissionEntitySafe(killer), wanted, curTerr, cat, rTerr, facHint);
+                int idx = promoteOrCaptureWorldNpc(killer, km, cat, rTerr, facHint, "matou_jogador",
+                                                   "Eliminou o jogador em " + std::string(territoryName(curTerr)),
+                                                   true, CAUSE_KILLED_PLAYER);
                 const RivalProfile& nr = g_rivals[idx];
-                char msg[220];
-                std::snprintf(msg, sizeof(msg), tr(
-                    "NOVO NEMESIS (%s): %s (%s) te derrubou e virou %s!",
-                    "NEW NEMESIS (%s): %s (%s) took you down -> %s!",
-                    "NUEVO NEMESIS (%s): %s (%s) te derribo -> %s!",
-                    "NOUVEAU NEMESIS (%s): %s (%s) vous a abattu -> %s!",
-                    "NEUER NEMESIS (%s): %s (%s) besiegte dich -> %s!"
-                ), categoryLabel(nr.category), nr.name.c_str(),
-                   nr.faction.c_str(), rankLabel(nr.category, nr.rank));
-                showNotification(msg);
+                pushToast("NOVO NEMESIS",
+                          nr.name + " (" + nr.faction + ")",
+                          std::string(tr("Te derrubou e virou ", "Took you down -> ", "Te derribo -> ", "Vous a abattu -> ", "Besiegte dich -> ")) +
+                              rankLabelLang(g_cfg.language, nr.category, nr.rank),
+                          categoryAccentColor(nr.category), 4200, true);
+                requestSave(true);
             }
         }
         return;
     }
-    if (!playerDead) {
-        g_playerWasDead = false;
-    }
+    if (!playerDead) g_playerWasDead = false;
 
-    // 2. Monitorar rival ativo + Moral em Combate (fuga de covardes)
+    // 2. Monitorar Rival Ativo (Fuga, Nocaute com Escolha Moral, Morte com Bounty, Despawn > 155m)
     if (g_activeRivalIdx >= 0 && g_activeRivalIdx < static_cast<int>(g_rivals.size())) {
         RivalProfile& r = g_rivals[g_activeRivalIdx];
-        if (!ENTITY::DOES_ENTITY_EXIST(g_activePed)) {
-            r.revenge = (r.revenge + (g_activeFleeing ? 18 : 10));
-            if (r.revenge > 100) r.revenge = 100;
-            corePushEvent(r.id, "medo", g_activeFleeing ? "fugiu_em_panico" : "rival_escapou");
-            pushNews(std::string(tr("[FUGA] ", "[ESCAPED] ", "[HUIDA] ", "[FUITE] ", "[FLUCHT] ")) + r.name + tr(" escapou vivo!", " escaped alive!", " escapo vivo!", " s'est echappe!", " ist entkommen!"));
-            coreSaveAll();
-            char msg[192];
-            std::snprintf(msg, sizeof(msg), tr(
-                "NEMESIS: %s escapou e guardou rancor!",
-                "NEMESIS: %s escaped and holds a grudge!",
-                "NEMESIS: %s escapo y guarda rencor!",
-                "NEMESIS: %s a fui et garde rancune!",
-                "NEMESIS: %s entkam und hegt Groll!"
-            ), r.name.c_str());
-            showNotification(msg);
+        if (!g_activePed.valid() || !ENTITY::DOES_ENTITY_EXIST(g_activePed)) {
+            r.revenge = clampInt(r.revenge + (g_activeFleeing ? 18 : 10), 0, 100);
+            g_core.pushEvent(r, rankLabelLang(g_cfg.language, r.category, r.rank),
+                             "fuga", "Escapou vivo em " + std::string(territoryName(curTerr)));
+            pushNews("[FUGA] " + r.name + " escapou vivo!");
+            pushToast("FUGA",
+                      r.name + " — " + tr("Escapou Vivo!", "Escaped Alive!", "Escapo Vivo!", "S'est Echappe!", "Lebend Entkommen!"),
+                      tr("Guardou rancor para o proximo encontro.", "Holds a grudge for your next clash.",
+                         "Guardo rencor.", "Garde rancune.", "Hegt Groll fuers naechste Mal."),
+                      leonida::kColHonorBad, 3400, true);
             clearActiveRival(false);
+            requestSave(false);
             return;
         }
+
         if (isPedDefeated(g_activePed)) {
-            bool knockedOut = isPedKnockedOut(g_activePed);
-            r.scars += 1;
-            r.revenge = (r.revenge + (knockedOut ? 15 : 12) > 100) ? 100 : (r.revenge + (knockedOut ? 15 : 12));
-            bool opLeveled = false;
-            if (r.category == CAT_ILLEGAL_OP && r.rank < 4) {
-                r.rank += 1;
-                r.weaponKey = weaponForRank(r.category, r.rank);
-                opLeveled = true;
+            bool knockedOut = isPedKnockedOut(g_activePed) && (ENTITY::IS_ENTITY_DEAD(g_activePed) == FALSE);
+            if (knockedOut) {
+                // Abre a Janela de Escolha Moral de 6.5s (Poupar Y / Humilhar T / Executar)
+                if (nativeExists(0xE9500D321E10C3EDull)) TASK::CLEAR_PED_TASKS(g_activePed, FALSE, FALSE);
+                g_koChoice.active      = true;
+                g_koChoice.rivalIdx    = g_activeRivalIdx;
+                g_koChoice.ped         = g_activePed;
+                g_koChoice.expiresAtMs = now + 6500;
+                return;
             }
-            int kills = incrementFactionKillCount(r.category, r.territory);
-            // Fase 3: Recompensa real ao derrotar/nocautear Nemesis (alivia pressao local + ajusta reputacao)
+
+            // Derrota letal: detecta causa exata (tiro vs atropelamento), dropa bounty e adapta para retorno ou sucessao!
+            int cause = detectDefeatCause(g_activePed, me, false);
+            r.scars += 1;
+            r.revenge = clampInt(r.revenge + 14, 0, 100);
+            registerDefeatAdaptation(r, cause);
+
+            incrementFactionKillCount(r.category, r.territory);
             if (r.category == CAT_GANG || r.category == CAT_ILLEGAL_OP) {
-                adjustHonor(knockedOut ? +5 : +4, nullptr);
+                adjustHonor(+4, nullptr);
                 if (g_killsGangs[curTerr] > 1) --g_killsGangs[curTerr];
             } else if (r.category == CAT_POLICE || r.category == CAT_SHOP) {
-                adjustHonor(knockedOut ? -1 : -3, nullptr);
+                adjustHonor(-4, nullptr);
             }
             if (r.temperament == TEMP_LOYAL) {
                 for (auto& ally : g_rivals) {
-                    if (ally.id != r.id && ally.category == r.category) {
-                        ally.revenge = (ally.revenge + 6 > 100) ? 100 : (ally.revenge + 6);
+                    if (ally.id != r.id && ally.status != STATUS_DEAD && ally.category == r.category) {
+                        ally.revenge = clampInt(ally.revenge + 8, 0, 100);
                     }
                 }
             }
-            const char* rTitle = dynamicTitleForRival(r);
-            const char* newsTag = knockedOut
-                ? tr("[NOCAUTE] ", "[KNOCKOUT] ", "[NOQUEADO] ", "[KO] ", "[KO] ")
-                : tr("[ABATE] ", "[KILLED] ", "[BAJA] ", "[ELIMINE] ", "[BESIEGT] ");
-            pushNews(std::string(newsTag) + r.name + " (" + rTitle + ") - " + territoryName(curTerr));
-            if (opLeveled) {
-                pushNews(std::string(tr("[OP.ILEGAL] ", "[ILLEGAL OP] ", "[OP.ILEGAL] ", "[OP.ILLEGALE] ", "[ILLEGAL OP] ")) + r.name + " -> Nv." + std::to_string(r.rank) + " (" + rankLabel(r.category, r.rank) + ")");
+
+            const char* kindStr = (cause == CAUSE_VEHICLE) ? "atropelado" : "dano_tiro";
+            g_core.pushEvent(r, rankLabelLang(g_cfg.language, r.category, r.rank),
+                             kindStr, "Abatido em " + std::string(territoryName(curTerr)));
+            pushNews("[DERROTADO] " + r.name + " (" + dynamicTitleForRival(g_cfg.language, r) + ") — Bounty $" + std::to_string(r.bountyDollars()));
+            triggerSuccessionIfLeader(r, false);
+
+            char body[160];
+            std::snprintf(body, sizeof(body), "%s ($%d) | %s",
+                          tr("Recompensa no corpo", "Cash dropped on body", "Botin en el cuerpo", "Prime au sol", "Kopfgeld am Boden"),
+                          r.bountyDollars(),
+                          tr("Pressao local reduzida", "Local heat cooled", "Presion reducida", "Pression reduite", "Druck gesenkt"));
+            pushToast("VITORIA",
+                      r.name + " — " + tr("Nemesis Derrotado!", "Nemesis Defeated!", "Nemesis Derrotado!", "Nemesis Vaincu!", "Nemesis Besiegt!"),
+                      body, leonida::kColHonorGood, 3800, true);
+            if (r.category == CAT_ILLEGAL_OP) {
+                g_lastOpBossDefeatedMs = now;
+                g_lastOpBossPos = myPos;
             }
-            triggerSuccessionIfLeader(r);
-            corePushEvent(r.id, "dano_grave", knockedOut ? "nocauteado_pelo_jogador" : "derrotado_pelo_jogador");
-            coreSaveAll();
-            char msg[240];
-            if (opLeveled) {
-                std::snprintf(msg, sizeof(msg), tr(
-                    "%s (%s) %s -> subiu para Nivel %d!",
-                    "%s (%s) %s -> leveled up to Rank %d!",
-                    "%s (%s) %s -> subio a Nivel %d!",
-                    "%s (%s) %s -> monte Niveau %d!",
-                    "%s (%s) %s -> Rang %d!"
-                ), r.name.c_str(), rTitle, knockedOut ? "nocauteado" : "derrotado", r.rank);
-            } else {
-                std::snprintf(msg, sizeof(msg), tr(
-                    "%s (%s) %s! Pressao local reduzida (Total: %d)",
-                    "%s (%s) %s! Local heat cooled (Total: %d)",
-                    "%s (%s) %s! Presion reducida (Total: %d)",
-                    "%s (%s) %s! Pression reduite (Total: %d)",
-                    "%s (%s) %s! Druck gesenkt (Total: %d)"
-                ), r.name.c_str(), rTitle, knockedOut ? "nocauteado" : "derrotado", kills);
-            }
-            pushNativePopup(knockedOut ? "NEMESIS NOCAUTEADO" : "NEMESIS DERROTADO",
-                            r.name + " - " + rTitle, msg, leonida::kColHonorGood, 3800, true);
             clearActiveRival(false);
-            g_activeFarSinceMs = 0;
+            requestSave(false);
             return;
         }
-        // Fase 2: Despawn inteligente se o rival ficar > 155m por mais de 10s (sem deixar NPC parado no mapa)
+
+        // Despawn limpo se ficar > 155m por 10s
         Vector3 rPos = ENTITY::GET_ENTITY_COORDS(g_activePed, TRUE);
         float rdx = rPos.x - myPos.x, rdy = rPos.y - myPos.y;
         if (rdx * rdx + rdy * rdy > 155.0f * 155.0f) {
             if (g_activeFarSinceMs == 0) g_activeFarSinceMs = now;
             else if (now - g_activeFarSinceMs >= 10000) {
-                g_activeFarSinceMs = 0;
                 clearActiveRival(false);
                 return;
             }
         } else {
             g_activeFarSinceMs = 0;
         }
-        // Checar moral em combate (Covardes fogem com vida < 35%)
-        if (g_cfgCombatMorale && !g_activeFleeing && r.temperament == TEMP_COWARD &&
+
+        // Moral em Combate: Covardes fogem com vida < 35%
+        if (g_cfg.combatMorale && !g_activeFleeing && r.temperament == TEMP_COWARD &&
             nativeExists(0x158C3F087DC97878ull) && nativeExists(0x9202831602BAE8A5ull)) {
             int curHp = ENTITY::GET_ENTITY_HEALTH(g_activePed);
             if (curHp > 0 && curHp < (g_activeMaxHp * 35 / 100)) {
                 g_activeFleeing = true;
                 TASK::TASK_FLEE_PED(g_activePed, me, 0, -1);
-                char msg[200];
-                std::snprintf(msg, sizeof(msg), tr(
-                    "MORAL QUEBRADA: %s entrou em panico e esta fugindo!",
-                    "MORALE BROKEN: %s panicked and is fleeing!",
-                    "MORAL ROTA: %s entro en panico y huye!",
-                    "MORAL BRISE: %s panique et prend la fuite!",
-                    "MORAL GEBROCHEN: %s geriet in Panik und flieht!"
-                ), r.name.c_str());
-                pushNews(std::string(tr("[MORAL] ", "[MORALE] ", "[MORAL] ", "[MORAL] ", "[MORAL] ")) + r.name + tr(" fugiu do combate!", " fled combat!", " huyo del combate!", " a fui le combat!", " floh aus dem Kampf!"));
-                showNotification(msg);
+                setOverheadBark(g_activePed,
+                                tr("\"Para! A gente se tromba depois!\"", "\"Back off! This isn't over!\"",
+                                   "\"Basta! Nos veremos luego!\"", "\"Recule! Ce n'est pas fini!\"", "\"Genug! Wir sehen uns wieder!\""),
+                                leonida::kColHonorBad, 3200);
+                pushNews("[MORAL] " + r.name + " entrou em panico e fugiu!");
+                pushToast("MORAL",
+                          r.name + " — " + tr("Moral Quebrada!", "Morale Broken!", "Moral Rota!", "Moral Brise!", "Moral Gebrochen!"),
+                          tr("Entrou em panico e esta fugindo!", "Panicked and is fleeing combat!",
+                             "Entro en panico y huye!", "Panique et fuit le combat!", "Geriet in Panik und flieht!"),
+                          leonida::kColHonorBad, 3200, true);
             }
         }
         return;
     }
 
-    // 3. Monitorar NPCs JA CARREGADOS no mapa
+    // 2b. Chefe Nemesis Garantido em Operacoes Ilegais: ao chegar perto de qualquer Op. Ilegal (fora de missao da historia),
+    // ja promove/vincula automaticamente um chefe Nemesis pronto no local (funciona inclusive em interiores/galpoes)!
+    bool storyMissionNow = g_cfg.missionProtection && leonida::isStoryMissionActive();
+    if (g_cfg.opsAndMissions && !playerDead && !storyMissionNow && g_activeRivalIdx < 0 &&
+        (now - g_lastOpBossScanMs >= 1100) && nativeExists(0x8173B594DC070A03ull)) {
+        g_lastOpBossScanMs = now;
+        bool onSameOpCooldown = false;
+        if (g_lastOpBossDefeatedMs != 0 && (now - g_lastOpBossDefeatedMs < 45000ULL)) {
+            float odx = myPos.x - g_lastOpBossPos.x;
+            float ody = myPos.y - g_lastOpBossPos.y;
+            if (odx * odx + ody * ody < 75.0f * 75.0f) {
+                onSameOpCooldown = true;
+            } else {
+                g_lastOpBossDefeatedMs = 0;
+            }
+        }
+        if (!onSameOpCooldown) {
+            struct { int count; int pad; Entity peds[24]; } opBuf{};
+            opBuf.count = 24;
+            PED::GET_PED_NEARBY_PEDS(me, reinterpret_cast<uint64_t>(&opBuf), -1);
+            int foundN = (opBuf.count > 0 && opBuf.count <= 24) ? opBuf.count : 24;
+
+            Ped bestPed{};
+            uint64_t bestMk = 0;
+            int bestTerr = curTerr;
+            std::string bestFac;
+            int bestScore = -1;
+            float bestDistSq = 75.0f * 75.0f;
+
+            for (int i = 0; i < foundN; ++i) {
+                Ped cand = opBuf.peds[i];
+                if (!cand.valid() || !ENTITY::DOES_ENTITY_EXIST(cand) || cand == me || isPedDefeated(cand)) continue;
+                if (findAllyByPed(cand) != nullptr) continue;
+                uint64_t cmk = getEntityModel64(cand);
+                if (cmk == 0) continue;
+                int ccat = CAT_STREET, cterr = curTerr;
+                std::string cfac;
+                classifyModel(cmk, isMissionEntitySafe(cand), wanted, curTerr, ccat, cterr, cfac);
+                if (ccat != CAT_ILLEGAL_OP) continue;
+
+                Vector3 cPos = ENTITY::GET_ENTITY_COORDS(cand, TRUE);
+                float dx = cPos.x - myPos.x, dy = cPos.y - myPos.y;
+                float d2 = dx * dx + dy * dy;
+                if (d2 > 75.0f * 75.0f) continue;
+
+                int score = isIllegalOpLeaderModel(cmk) ? 2 : 1;
+                if (findRivalByBoundPed(cand) >= 0) score = 3;
+                if (score > bestScore || (score == bestScore && d2 < bestDistSq)) {
+                    bestScore = score;
+                    bestDistSq = d2;
+                    bestPed = cand;
+                    bestMk = cmk;
+                    bestTerr = cterr;
+                    bestFac = cfac;
+                }
+            }
+
+            if (bestPed.valid()) {
+                int existingIdx = findRivalByBoundPed(bestPed);
+                bool isReturning = false;
+                if (existingIdx < 0) {
+                    int matchIdx = findMatchingIllegalOpRivalIdx(bestMk, bestTerr, bestFac);
+                    if (matchIdx >= 0 && matchIdx < static_cast<int>(g_rivals.size()) &&
+                        g_rivals[matchIdx].status != STATUS_DEAD &&
+                        (!g_rivals[matchIdx].boundPed.valid() || !ENTITY::DOES_ENTITY_EXIST(g_rivals[matchIdx].boundPed))) {
+                        existingIdx = matchIdx;
+                        isReturning = true;
+                        g_rivals[existingIdx].encounters += 1;
+                    }
+                }
+                if (existingIdx < 0) {
+                    existingIdx = promoteOrCaptureWorldNpc(
+                        bestPed, bestMk, CAT_ILLEGAL_OP, bestTerr, bestFac,
+                        "operacao_ilegal", "Chefe de Operacao Ilegal em " + std::string(territoryName(bestTerr)),
+                        false, CAUSE_NONE);
+                }
+                engageActiveNemesisEncounter(existingIdx, bestPed, me, isReturning, false);
+                requestSave(false);
+                return;
+            }
+        }
+    }
+
+    // 3. Scanner Multi-Inimigo (GET_PED_NEARBY_PEDS): nao perde alvos em tiroteios com varios NPCs!
     if (now - g_lastWorldScanMs >= 450) {
         g_lastWorldScanMs = now;
-        if (g_watchedModelKey != 0) {
-            if (!ENTITY::DOES_ENTITY_EXIST(g_watchedWorldPed)) {
-                int idx = promoteOrCaptureWorldNpc(g_watchedModelKey, g_watchedCategory, g_watchedTerritory,
-                                                   g_watchedFactionHint, "sobreviveu_ao_jogador", false);
+
+        // 3a. Atualiza peds ja observados em combate
+        for (size_t i = 0; i < g_watchedCombatPeds.size(); ) {
+            WatchedCombatPed w = g_watchedCombatPeds[i];
+            if (!w.ped.valid() || !ENTITY::DOES_ENTITY_EXIST(w.ped)) {
+                int idx = promoteOrCaptureWorldNpc(Ped{}, w.modelKey, w.category, w.territory, w.factionHint,
+                                                   "fuga", "Sobreviveu ferido em " + std::string(territoryName(w.territory)),
+                                                   false, CAUSE_GUNSHOT);
                 const RivalProfile& nr = g_rivals[idx];
-                char msg[210];
-                std::snprintf(msg, sizeof(msg), tr(
-                    "SOBREVIVENTE NEMESIS (%s): %s (%s) escapou ferido e vai voltar!",
-                    "NEMESIS SURVIVOR (%s): %s (%s) escaped wounded and will return!",
-                    "SUPERVIVIENTE NEMESIS (%s): %s (%s) escapo herido y volvera!",
-                    "SURVIVANT NEMESIS (%s): %s (%s) s'est enfui et reviendra!",
-                    "NEMESIS-UEBERLEBENDER (%s): %s (%s) entkam und kehrt zurueck!"
-                ), categoryLabel(nr.category), nr.name.c_str(), nr.faction.c_str());
-                showNotification(msg);
-                g_watchedWorldPed = Ped{};
-                g_watchedModelKey = 0;
-                g_watchedFactionHint.clear();
-            } else if (isPedDefeated(g_watchedWorldPed)) {
-                bool ko = isPedKnockedOut(g_watchedWorldPed);
-                g_lastCountedKoPed = g_watchedWorldPed;
-                g_lastCountedKoMs = now;
-                recordFactionKillEscalation(g_watchedCategory, g_watchedTerritory, g_watchedFactionHint, g_watchedModelKey);
-                if (ko && g_watchedModelKey != 0) {
-                    promoteOrCaptureWorldNpc(g_watchedModelKey, g_watchedCategory, g_watchedTerritory,
-                                             g_watchedFactionHint, "nocauteado_pelo_jogador", false);
-                    pushNativePopup("NOCAUTE", "NPC desmaiado contabilizado!",
-                                    "Rancor registrado sem precisar matar.", leonida::kColHonorGood, 2800, false);
-                }
-                g_watchedWorldPed = Ped{};
-                g_watchedModelKey = 0;
-                g_watchedFactionHint.clear();
+                pushToast("SOBREVIVENTE",
+                          nr.name + " (" + nr.faction + ")",
+                          tr("Escapou ferido e jurou voltar!", "Escaped wounded and swore to return!",
+                             "Escapo herido y volvera!", "S'est enfui blesse et reviendra!", "Entkam verwundet und kehrt zurueck!"),
+                          categoryAccentColor(nr.category), 3600, true);
+                g_watchedCombatPeds.erase(g_watchedCombatPeds.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
             }
-        } else if (nativeExists(0x58807E9B3CC54789ull) && nativeExists(0xEEBC537984918413ull)) {
-            Ped nearest{};
-            BOOL found = PED::GET_CLOSEST_PED(myPos, 30.0f, TRUE, TRUE,
-                                              reinterpret_cast<uint64_t>(&nearest),
-                                              FALSE, TRUE, -1, 0);
-            if (found && ENTITY::DOES_ENTITY_EXIST(nearest) && nearest != me &&
-                !(nearest == g_lastCountedKoPed && (now - g_lastCountedKoMs < 15000)) &&
-                ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(nearest, me, TRUE, TRUE)) {
-                uint64_t mk = getEntityModel64(nearest);
-                bool isMiss = isMissionEntitySafe(nearest);
-                int cat = CAT_STREET;
-                int rTerr = curTerr;
+            if (isPedDefeated(w.ped)) {
+                bool ko = isPedKnockedOut(w.ped) && (ENTITY::IS_ENTITY_DEAD(w.ped) == FALSE);
+                int cause = detectDefeatCause(w.ped, me, ko);
+                g_lastCountedKoPed = w.ped;
+                g_lastCountedKoMs  = now;
+                recordFactionKillEscalation(w.category, w.territory, w.factionHint, w.modelKey);
+                if (ko && w.modelKey != 0) {
+                    const char* koKind = (cause == CAUSE_VEHICLE) ? "atropelado" : "nocaute";
+                    int idx = promoteOrCaptureWorldNpc(w.ped, w.modelKey, w.category, w.territory, w.factionHint,
+                                                       koKind, "Nocauteado na rua em " + std::string(territoryName(w.territory)),
+                                                       false, cause);
+                    const RivalProfile& nr = g_rivals[idx];
+                    adjustHonor((w.category == CAT_POLICE || w.category == CAT_SHOP || w.category == CAT_STREET) ? -1 : +1, nullptr);
+                    pushToast("NOCAUTE",
+                              nr.name + " — " + tr("Rival Nocauteado", "Rival Knocked Out", "Rival Noqueado", "Rival Assomme", "Rivale Ausgeknockt"),
+                              tr("Sobreviveu e vai lembrar dos seus punhos.", "Survived and will remember your fists.",
+                                 "Sobrevivio y recordara tus punos.", "A survecu et s'en souviendra.", "Ueberlebte und merkt sich deine Faeuste."),
+                              leonida::kColHonorGood, 3000, true);
+                } else {
+                    adjustHonor((w.category == CAT_POLICE || w.category == CAT_SHOP || w.category == CAT_STREET) ? -7 : -2, nullptr);
+                }
+                g_watchedCombatPeds.erase(g_watchedCombatPeds.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+            if (now - w.taggedAtMs > 90000) {
+                g_watchedCombatPeds.erase(g_watchedCombatPeds.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+            ++i;
+        }
+
+        // 3b. Escaneia ate 24 NPCs proximos procurando quem sofreu dano do jogador
+        if (!storyMissionNow && nativeExists(0xEEBC537984918413ull)) {
+            std::vector<Ped> candidates;
+            if (nativeExists(0x8173B594DC070A03ull)) {
+                struct { int count; int pad; Entity peds[24]; } nb{};
+                nb.count = 24;
+                PED::GET_PED_NEARBY_PEDS(me, reinterpret_cast<uint64_t>(&nb), -1);
+                int n = (nb.count > 0 && nb.count <= 24) ? nb.count : 24;
+                for (int i = 0; i < n; ++i) if (nb.peds[i].valid()) candidates.push_back(nb.peds[i]);
+            } else if (nativeExists(0x58807E9B3CC54789ull)) {
+                Ped nearest{};
+                if (PED::GET_CLOSEST_PED(myPos, 30.0f, TRUE, TRUE, reinterpret_cast<uint64_t>(&nearest), FALSE, TRUE, -1, 0)) {
+                    candidates.push_back(nearest);
+                }
+            }
+
+            for (Ped cand : candidates) {
+                if (!cand.valid() || !ENTITY::DOES_ENTITY_EXIST(cand) || cand == me) continue;
+                if (cand == g_lastCountedKoPed && (now - g_lastCountedKoMs < 15000)) continue;
+                if (isProtectedStoryPed(cand, curTerr, wanted) || findAllyByPed(cand) != nullptr) continue;
+
+                bool alreadyWatched = false;
+                for (const auto& w : g_watchedCombatPeds) if (w.ped == cand) { alreadyWatched = true; break; }
+                if (alreadyWatched) continue;
+
+                if (!ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(cand, me, TRUE, TRUE)) continue;
+
+                uint64_t mk = getEntityModel64(cand);
+                if (mk == 0) continue;
+                int cat = CAT_STREET, rTerr = curTerr;
                 std::string facHint;
-                classifyModel(mk, isMiss, wanted, curTerr, cat, rTerr, facHint);
-                if (isPedDefeated(nearest)) {
-                    bool ko = isPedKnockedOut(nearest);
-                    g_lastCountedKoPed = nearest;
-                    g_lastCountedKoMs = now;
+                classifyModel(mk, isMissionEntitySafe(cand), wanted, curTerr, cat, rTerr, facHint);
+                if (protectedCtx && cat != CAT_ILLEGAL_OP) continue;
+
+                if (isPedDefeated(cand)) {
+                    bool ko = isPedKnockedOut(cand) && (ENTITY::IS_ENTITY_DEAD(cand) == FALSE);
+                    g_lastCountedKoPed = cand;
+                    g_lastCountedKoMs  = now;
                     recordFactionKillEscalation(cat, rTerr, facHint, mk);
                     if (ko) {
-                        if (mk != 0 && !isMiss) {
-                            promoteOrCaptureWorldNpc(mk, cat, rTerr, facHint, "nocauteado_pelo_jogador", false);
-                        }
-                        adjustHonor((cat == CAT_POLICE || cat == CAT_SHOP || cat == CAT_STREET) ? -1 : 0, nullptr);
-                        pushNativePopup("NOCAUTE", "NPC desmaiado contabilizado!",
-                                        "Rancor registrado sem precisar matar.", leonida::kColHonorGood, 2800, false);
+                        int idx = promoteOrCaptureWorldNpc(cand, mk, cat, rTerr, facHint,
+                                                           "nocaute", "Nocauteado em " + std::string(territoryName(rTerr)),
+                                                           false, CAUSE_MELEE_KO);
+                        pushToast("NOCAUTE",
+                                  g_rivals[idx].name + " — " + tr("Rival Registrado", "Rival Logged", "Rival Registrado", "Rival Enregistre", "Rivale Registriert"),
+                                  tr("Nocaute registrado no dossie.", "Knockout logged in dossier.", "Nocaut registrado.", "KO enregistre.", "KO im Dossier."),
+                                  leonida::kColHonorGood, 2800, true);
                     } else {
-                        adjustHonor((cat == CAT_POLICE || cat == CAT_SHOP || cat == CAT_STREET) ? -8 : -2, nullptr);
+                        adjustHonor((cat == CAT_POLICE || cat == CAT_SHOP || cat == CAT_STREET) ? -7 : -2, nullptr);
                     }
-                } else if (mk != 0 && !isMiss) {
-                    applyProvocationToPed(nearest, me, curTerr, wanted, 10, now);
-                    adjustHonor(-2, nullptr);
-                    g_watchedWorldPed = nearest;
-                    g_watchedModelKey = mk;
-                    g_watchedCategory = cat;
-                    g_watchedTerritory = rTerr;
-                    g_watchedFactionHint = facHint;
+                    continue;
+                }
 
-                    // Se o jogador entrou em combate real fora de interior e nao ha Nemesis ativo, promove o alvo vivo
-                    if (!inInterior && g_activeRivalIdx < 0 && nativeExists(0x158C3F087DC97878ull)) {
-                        int curHp = ENTITY::GET_ENTITY_HEALTH(nearest);
-                        if (curHp > 0 && curHp <= 170) {
-                            int idx = promoteOrCaptureWorldNpc(mk, cat, rTerr, facHint, "combate_direto", false);
-                            RivalProfile& r = g_rivals[idx];
-                            g_activeMaxHp = buffRivalPed(nearest, r);
-                            if (nativeExists(0xF8453B7B0E991B7Bull)) {
-                                TASK::TASK_COMBAT_PED(nearest, me, 0, 0, 16, 0);
-                            }
-                            g_activeMarker = mapMarkerAddForEntity(nearest, VH_MARKER_OBJECTIVE);
-                            g_activePed = nearest;
-                            g_activeRivalIdx = idx;
-                            g_activeFleeing = false;
-                            g_activeFarSinceMs = 0;
-                            pushNativePopup("NEMESIS ATIVO", r.name + " - " + dynamicTitleForRival(r),
-                                            r.faction + " | Marcado no mapa", categoryAccentColor(r.category), 3600, true);
-                        }
+                if (g_watchedCombatPeds.size() < 12) {
+                    g_watchedCombatPeds.push_back(WatchedCombatPed{cand, mk, cat, rTerr, facHint, now});
+                }
+
+                // Se entrou em luta direta e nao ha Nemesis ativo, promove o combatente vivo!
+                if (g_activeRivalIdx < 0 && nativeExists(0x158C3F087DC97878ull)) {
+                    int curHp = ENTITY::GET_ENTITY_HEALTH(cand);
+                    if (curHp > 0 && curHp <= 180) {
+                        int idx = promoteOrCaptureWorldNpc(cand, mk, cat, rTerr, facHint,
+                                                           "rancor", "Combate direto em " + std::string(territoryName(rTerr)),
+                                                           false, CAUSE_NONE);
+                        engageActiveNemesisEncounter(idx, cand, me, false);
+                        break;
                     }
                 }
             }
         }
     }
 
-    // 4. Retorno automatico organico (Fase 1 Interior Safety + Fase 2 Disfarce de Veiculo + Cooldown INI)
+    // 4. Retorno Automatico 100% Organico (pausado em interiores, agua e missoes da historia!)
     bool inWater = nativeExists(0x53BB98DC221A3EDAull) && (ENTITY::IS_ENTITY_IN_WATER(me) != FALSE);
-    bool inVeh   = isPlayerInAnyVehicle(me);
+    bool inVeh   = isPlayerInAnyVehicleSafe(me);
     float speed  = nativeExists(0x5ACC207E04945AEFull) ? ENTITY::GET_ENTITY_SPEED(me) : 0.0f;
-    ULONGLONG baseCooldownMs = static_cast<ULONGLONG>(g_cfgAmbushCooldownS) * 1000ULL;
-    ULONGLONG vehPenaltyMs   = inVeh ? 60000ULL : 0ULL; // Dentro de carro dificulta reconhecimento
-    float maxAmbushSpeed     = inVeh ? 8.0f : 15.0f;
+    ULONGLONG baseCooldownMs = static_cast<ULONGLONG>(g_cfg.ambushCooldownS) * 1000ULL;
+    ULONGLONG vehPenaltyMs   = inVeh ? 45000ULL : 0ULL;
+    float maxAmbushSpeed     = inVeh ? 14.0f : 16.0f;
 
-    if (g_cfgAutoAmbushes && !playerDead && !inWater && !inInterior && speed < maxAmbushSpeed) {
-        if (g_cfgPoliceNemesis && wanted >= 2 && (g_lastPoliceAmbushMs == 0 || now - g_lastPoliceAmbushMs >= (90000ULL + g_nextAmbushJitterMs))) {
+    if (g_cfg.autoAmbushes && !playerDead && !inWater && !protectedCtx && speed < maxAmbushSpeed && countLiveRivals() > 0) {
+        // Prioridade 1: Rival marcado manualmente como ALVO DE CACA no Dossie
+        for (int i = 0; i < static_cast<int>(g_rivals.size()); ++i) {
+            if (g_rivals[i].status == STATUS_HUNTED &&
+                (now - g_lastGangAmbushMs >= 25000ULL)) {
+                spawnRivalByCategory(g_rivals[i].category, true, i);
+                if (g_activeRivalIdx >= 0) return;
+            }
+        }
+
+        if (g_cfg.policeNemesis && wanted >= 2 && (g_lastPoliceAmbushMs == 0 || now - g_lastPoliceAmbushMs >= (90000ULL + g_nextAmbushJitterMs))) {
             spawnRivalByCategory(CAT_POLICE, true);
-        } else if (g_cfgOpsAndMissions && wanted == 0 && (g_killsIllegalOp >= 1 || g_killsMission >= 2) &&
+        } else if (g_cfg.opsAndMissions && wanted == 0 && (g_killsIllegalOp >= 1 || g_killsMission >= 2) &&
                    (g_lastOpAmbushMs == 0 || now - g_lastOpAmbushMs >= (baseCooldownMs + vehPenaltyMs + g_nextAmbushJitterMs))) {
             spawnRivalByCategory((g_killsIllegalOp >= g_killsMission) ? CAT_ILLEGAL_OP : CAT_MISSION, true);
         } else if (wanted == 0 && (now - g_lastGangAmbushMs >= (baseCooldownMs + vehPenaltyMs + g_nextAmbushJitterMs))) {
@@ -2718,439 +2258,872 @@ static void monitorWorldAndNemesis() {
             if (topGang >= 0 && (g_rivals[topGang].revenge >= 35 || g_killsGangs[curTerr] >= 2)) {
                 spawnRivalByCategory(CAT_GANG, true);
             }
-        } else if (g_cfgShopsAndStreet && wanted == 0 && (g_killsShop >= 2 || g_killsStreet >= 3) &&
+        } else if (g_cfg.shopsAndStreet && wanted == 0 && (g_killsShop >= 2 || g_killsStreet >= 3) &&
                    (g_lastCivilAmbushMs == 0 || now - g_lastCivilAmbushMs >= (baseCooldownMs + 45000ULL + vehPenaltyMs + g_nextAmbushJitterMs))) {
             spawnRivalByCategory((g_killsShop >= 2) ? CAT_SHOP : CAT_STREET, true);
         }
     }
 }
 
-static void promoteTopRivalManual() {
-    Ped me = PLAYER::PLAYER_PED_ID();
-    int curTerr = detectTerritoryFromCoords(ENTITY::GET_ENTITY_COORDS(me, TRUE));
-    int idx = (g_activeRivalIdx >= 0) ? g_activeRivalIdx : pickBestRivalIdx(CAT_ILLEGAL_OP, curTerr);
-    if (idx < 0) idx = 0;
-    if (idx >= static_cast<int>(g_rivals.size())) return;
-
-    RivalProfile& r = g_rivals[idx];
-    r.rank = (r.rank < 4) ? (r.rank + 1) : 4;
-    r.scars += 1;
-    r.revenge = (r.revenge + 15 > 100) ? 100 : (r.revenge + 15);
-    r.weaponKey = weaponForRank(r.category, r.rank);
-
-    corePushEvent(r.id, "dano_grave", "promovido_manual");
-    pushNews(std::string(tr("[EVOLUCAO] ", "[RANK UP] ", "[EVOLUCION] ", "[EVOLUTION] ", "[AUFSTIEG] ")) + r.name + " -> " + rankLabel(r.category, r.rank));
-    coreSaveAll();
-
-    char msg[192];
-    std::snprintf(msg, sizeof(msg), tr(
-        "Nemesis: %s agora e %s (Rancor %d, Cicatrizes %d)",
-        "Nemesis: %s is now %s (Grudge %d, Scars %d)",
-        "Nemesis: %s ahora es %s (Rencor %d, Cicatrices %d)",
-        "Nemesis: %s est maintenant %s (Rancune %d, Cicatrices %d)",
-        "Nemesis: %s ist jetzt %s (Groll %d, Narben %d)"
-    ), r.name.c_str(), rankLabel(r.category, r.rank), r.revenge, r.scars);
-    showNotification(msg);
-}
+// ---- Desenho do HUD & Dossie Interativo Estilo GTA VI (Vidro Fosco) --------
 
 static void drawNameCardOnTarget(Ped me, int curTerr) {
-    if (!g_cfgNameCard || g_menuOpen) return;
-    Entity aimed{};
-    BOOL hasTarget = FALSE;
-    if (nativeExists(0xF47CF152597E83EEull)) {
-        hasTarget = PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT(0, reinterpret_cast<uint64_t>(&aimed));
-    }
-    if (!hasTarget && nativeExists(0x6637598F5199C222ull)) {
-        hasTarget = PLAYER::GET_PLAYER_TARGET_ENTITY(0, reinterpret_cast<uint64_t>(&aimed));
-    }
-    if (!hasTarget || !ENTITY::DOES_ENTITY_EXIST(aimed) || aimed == me) return;
-    if (nativeExists(0xD225B15A307E896Eull) && !ENTITY::IS_ENTITY_A_PED(aimed)) return;
-    if (isPedDefeated(aimed)) return;
-    // Nunca desenha Name Card nem inventa nome em personagens de missao/historia (ex: Dook, Marv, etc.)
-    if (isMissionEntitySafe(aimed)) return;
+    if (!g_cfg.nameCard || g_menuOpen) return;
+    Entity aimed = getPlayerAimedPed(me);
+    int wanted = PLAYER::GET_PLAYER_WANTED_LEVEL(me);
+    if (!aimed.valid() || isPedDefeated(aimed) || isProtectedStoryPed(aimed, curTerr, wanted)) return;
 
     int hp = nativeExists(0x158C3F087DC97878ull) ? ENTITY::GET_ENTITY_HEALTH(aimed) : 100;
-    uint64_t mk = getEntityModel64(aimed);
 
-    // Checa se e o rival ativo ou um Nemesis conhecido do dossie
-    const RivalProfile* known = nullptr;
-    if (g_activeRivalIdx >= 0 && aimed == g_activePed) {
-        known = &g_rivals[g_activeRivalIdx];
-    } else if (mk != 0) {
-        for (const auto& r : g_rivals) {
-            if (r.modelKey == mk) { known = &r; break; }
-        }
-    }
+    // 1. Rival especifico vinculado (sem falso positivo em todo policial do mesmo modelo!)
+    int rIdx = findRivalByBoundPed(aimed);
+    const RivalProfile* known = (rIdx >= 0 && rIdx < static_cast<int>(g_rivals.size())) ? &g_rivals[rIdx] : nullptr;
 
+    // 2. Aliado Policial ou Lojista
+    const AllyNpc* ally = findAllyByPed(aimed);
+
+    // 3. NPC Provocado
     const ProvokedNpcState* prov = findProvokedState(aimed);
-    // Nao inventa nomes aleatorios em civis comuns: so mostra cartao para Nemesis reais ou NPCs com tensao ativa
-    if (!known && (!prov || (prov->anger <= 0 && !prov->calmed))) return;
 
-    int cat = CAT_STREET;
-    int rTerr = curTerr;
-    std::string facName;
-    std::string displayName;
-    std::string subInfo;
+    if (!known && !ally && (!prov || (prov->anger <= 0 && !prov->calmed))) return;
 
-    char angerBuf[56] = {};
-    if (prov && prov->anger > 0 && !prov->turnedHostile) {
-        std::snprintf(angerBuf, sizeof(angerBuf), " | %s %d%%", angerStageLabel(prov->anger, prov->calmed), prov->anger);
-    } else if (prov && prov->calmed && prov->anger <= 0) {
-        std::snprintf(angerBuf, sizeof(angerBuf), " | %s", angerStageLabel(0, true));
-    }
+    const float cx = 0.34f;
+    const float cy = 0.022f;
+    const float cw = 0.32f;
+    const float ch = 0.064f;
 
     if (known) {
-        cat = known->category;
-        displayName = known->name + " - " + dynamicTitleForRival(*known);
-        char buf[192];
-        std::snprintf(buf, sizeof(buf), "%s | %s | HP:%d | %s:%d%s%s",
-                      known->faction.c_str(), temperamentLabel(known->temperament),
-                      hp, tr("Rancor", "Grudge", "Rencor", "Rancune", "Groll"), known->revenge,
-                      (aimed == g_activePed && g_activeFleeing) ? tr(" | FUGINDO!", " | FLEEING!", " | HUYENDO!", " | FUIT!", " | FLIEHT!") : "",
-                      angerBuf);
-        subInfo = buf;
-    } else {
-        int wanted = PLAYER::GET_PLAYER_WANTED_LEVEL(me);
-        classifyModel(mk, false, wanted, curTerr, cat, rTerr, facName);
-        displayName = facName + " [" + categoryLabel(cat) + "]";
-        char buf[192];
-        std::snprintf(buf, sizeof(buf), "HP:%d%s | %s",
-                      hp, angerBuf,
-                      tr("Y / LT+A: Acalmar", "Y / LT+A: Defuse", "Y / LT+A: Calmar", "Y / LT+A: Apaiser", "Y / LT+A: Beruhigen"));
-        subInfo = buf;
+        uint32_t accent = categoryAccentColor(known->category);
+        std::string title = known->name + " • " + dynamicTitleForRival(g_cfg.language, *known);
+        char sub[200];
+        std::snprintf(sub, sizeof(sub), "%s | HP:%d | %s:%d%% | $%d%s",
+                      known->faction.c_str(), hp,
+                      tr("Rancor", "Grudge", "Rencor", "Rancune", "Groll"),
+                      known->revenge, known->bountyDollars(),
+                      (aimed == g_activePed && g_activeFleeing) ? tr(" [FUGINDO]", " [FLEEING]", " [HUYENDO]", " [FUIT]", " [FLIEHT]") : "");
+        drawRect(cx, cy, cw, ch, leonida::kColGlassBg);
+        drawRect(cx, cy + 0.004f, 0.0032f, ch - 0.008f, accent);
+        leonida::drawClippedText(title, cx + 0.010f, cy + 0.007f, 0.0158f, cw - 0.016f, categoryTitleColor(known->category), 0, 2);
+        leonida::drawClippedText(sub,   cx + 0.010f, cy + 0.034f, 0.0124f, cw - 0.016f, leonida::kColTextSecondary, 0, 0);
+        return;
     }
 
-    // Posicionado no topo central para NUNCA tampar o HUD de dialogo do GTA VI (canto inferior direito)
-    const float cx = 0.35f;
-    const float cy = 0.025f;
-    const float cw = 0.30f;
-    const float ch = 0.062f;
-    drawRect(cx, cy, cw, ch, 0x0E131CE2);
-    drawRect(cx, cy, 0.0045f, ch, categoryAccentColor(cat));
-    drawText(displayName.c_str(), cx + 0.011f, cy + 0.007f, 0.017f, categoryTitleColor(cat), 0);
-    drawText(subInfo.c_str(), cx + 0.011f, cy + 0.034f, 0.014f, 0xE5E7EBFF, 0);
+    if (ally) {
+        std::string title = (ally->category == CAT_POLICE)
+            ? tr("Policial Aliado (VCPD)", "Allied Officer (VCPD)", "Policia Aliado (VCPD)", "Policier Allie (VCPD)", "Verbuendeter Polizist")
+            : tr("Lojista Aliado", "Allied Shopkeeper", "Comerciante Aliado", "Commercant Allie", "Verbuendeter Haendler");
+        char sub[160];
+        std::snprintf(sub, sizeof(sub), "HP:%d | %s: %d%% %s",
+                      hp,
+                      tr("Amizade", "Friendship", "Amistad", "Amitie", "Freundschaft"),
+                      ally->friendship,
+                      ally->friendship >= 60 ? tr("(Te defende)", "(Defends you)", "(Te defiende)", "(Vous defend)", "(Verteidigt dich)") : "");
+        drawRect(cx, cy, cw, ch, leonida::kColGlassBg);
+        drawRect(cx, cy + 0.004f, 0.0032f, ch - 0.008f, leonida::kColNemesisAlly);
+        leonida::drawClippedText(title, cx + 0.010f, cy + 0.007f, 0.0154f, cw - 0.016f, leonida::kColNemesisAlly, 0, 2);
+        leonida::drawClippedText(sub,   cx + 0.010f, cy + 0.034f, 0.0124f, cw - 0.016f, leonida::kColTextSecondary, 0, 0);
+        return;
+    }
+
+    int cat = CAT_STREET, rTerr = curTerr;
+    std::string facName;
+    classifyModel(getEntityModel64(aimed), false, PLAYER::GET_PLAYER_WANTED_LEVEL(me), curTerr, cat, rTerr, facName);
+    std::string title = facName + " [" + categoryLabelLang(g_cfg.language, cat) + "]";
+    char sub[180];
+    std::snprintf(sub, sizeof(sub), "HP:%d | %s (%d%%) | [%s / LT+A] %s",
+                  hp, angerStageLabelLang(g_cfg.language, prov->anger, prov->calmed), prov->anger,
+                  vkKeyLabel(g_cfg.defuseKeyVk),
+                  tr("Acalmar", "Defuse", "Calmar", "Apaiser", "Beruhigen"));
+    drawRect(cx, cy, cw, ch, leonida::kColGlassBg);
+    drawRect(cx, cy + 0.004f, 0.0032f, ch - 0.008f, leonida::kColHonorBad);
+    leonida::drawClippedText(title, cx + 0.010f, cy + 0.007f, 0.0152f, cw - 0.016f, leonida::kColHonorBad, 0, 0);
+    leonida::drawClippedText(sub,   cx + 0.010f, cy + 0.034f, 0.0122f, cw - 0.016f, leonida::kColTextSecondary, 0, 0);
+}
+
+static void drawGlassMenuHeader(float x, float y, float w, const std::string& title, const std::string& subtitle, uint32_t accent) {
+    drawRect(x, y, w, 0.068f, leonida::kColGlassHeader);
+    drawRect(x, y, w, 0.0028f, accent);
+    leonida::drawClippedText(title,    x + 0.012f, y + 0.009f, 0.0185f, w - 0.024f, leonida::kColTextPrimary, 0, 2);
+    leonida::drawClippedText(subtitle, x + 0.012f, y + 0.040f, 0.0122f, w - 0.024f, leonida::kColTextSecondary, 0, 0);
 }
 
 static void drawHudAndMenu() {
-    // Popups nativos estilo GTA VI (canto superior esquerdo)
+    ULONGLONG now = GetTickCount64();
     g_popups.draw();
+    g_vendettaBanner.draw();
 
     Ped me = PLAYER::PLAYER_PED_ID();
     int curTerr = detectTerritoryFromCoords(ENTITY::GET_ENTITY_COORDS(me, TRUE));
 
-    // Cartao ao Mirar (Name Card on Target)
+    drawWorld3dIndicators(g_cfg, now, g_pendingPoliceCalls, g_provokedNpcs, g_koChoice, g_rivals, g_activeBark);
     drawNameCardOnTarget(me, curTerr);
 
-    // Banner no topo direito quando ha rival ativo
+    // Mini-HUD temporario de Honra quando ela muda (5.5s, canto superior direito discreto se sem rival ativo)
+    if (!g_menuOpen && g_activeRivalIdx < 0 && now < g_honorHudUntilMs) {
+        drawRect(0.76f, 0.022f, 0.215f, 0.040f, leonida::kColGlassBg);
+        drawHonorMeterBar(0.770f, 0.030f, 0.195f, g_honor, g_cfg.language);
+    }
+
+    // Card do Rival Ativo no canto superior direito
     if (g_activeRivalIdx >= 0 && g_activeRivalIdx < static_cast<int>(g_rivals.size())) {
         const RivalProfile& r = g_rivals[g_activeRivalIdx];
         uint32_t accent = categoryAccentColor(r.category);
-        uint32_t titleColor = categoryTitleColor(r.category);
-        drawRect(0.62f, 0.03f, 0.35f, 0.072f, 0x0E131CE4);
-        drawRect(0.62f, 0.03f, 0.005f, 0.072f, accent);
-        char line1[140];
-        char line2[160];
-        std::snprintf(line1, sizeof(line1), "%s: %s (%s)%s",
-                      categoryLabel(r.category), r.name.c_str(), dynamicTitleForRival(r),
-                      g_activeFleeing ? tr(" [FUGINDO!]", " [FLEEING!]", " [HUYENDO!]", " [FUIT!]", " [FLIEHT!]") : "");
-        std::snprintf(line2, sizeof(line2), "%s | %s | %s | R:%d",
-                      r.faction.c_str(), rankLabel(r.category, r.rank),
-                      temperamentLabel(r.temperament), r.revenge);
-        drawText(line1, 0.632f, 0.036f, 0.0185f, titleColor, 0);
-        drawText(line2, 0.632f, 0.065f, 0.0155f, 0xE5E7EBFF, 0);
+        drawRect(0.63f, 0.024f, 0.345f, 0.070f, leonida::kColGlassBg);
+        drawRect(0.63f, 0.028f, 0.0034f, 0.062f, accent);
+
+        std::string line1 = std::string(categoryLabelLang(g_cfg.language, r.category)) + ": " +
+                            r.name + " • " + dynamicTitleForRival(g_cfg.language, r) +
+                            (g_activeFleeing ? tr(" [FUGINDO!]", " [FLEEING!]", " [HUYENDO!]", " [FUIT!]", " [FLIEHT!]") : "");
+        char line2[180];
+        std::snprintf(line2, sizeof(line2), "%s | %s | $%d | %s:%d%%",
+                      r.faction.c_str(),
+                      tacticSummaryForRival(g_cfg.language, r),
+                      r.bountyDollars(),
+                      tr("Rancor", "Grudge", "Rencor", "Rancune", "Groll"),
+                      r.revenge);
+        leonida::drawClippedText(line1, 0.641f, 0.031f, 0.0160f, 0.326f, categoryTitleColor(r.category), 0, 2);
+        leonida::drawClippedText(line2, 0.641f, 0.059f, 0.0124f, 0.326f, leonida::kColTextSecondary, 0, 0);
     }
 
     if (!g_menuOpen) return;
 
+    // Bloqueia teclas e D-Pad/A/B do controle enquanto o Dossie esta aberto
     blockGameKey(VK_UP);
     blockGameKey(VK_DOWN);
+    blockGameKey(VK_LEFT);
+    blockGameKey(VK_RIGHT);
     blockGameKey(VK_RETURN);
     blockGameKey(VK_BACK);
+    blockGameKey(VK_ESCAPE);
+    blockGameInput(VH_BLOCK_PAD_NAV);
 
-    const float x = 0.04f;
-    const float y = 0.08f;
-    const float w = 0.40f;
-    const float headerH = 0.072f;
+    const float x = 0.035f;
+    const float y = 0.075f;
+    const float w = 0.415f;
+    const float headerH = 0.068f;
+    const int lang = g_cfg.language;
 
+    // ---- VIEW 1: DOSSIE DE RIVAIS (SELECIONAVEL) ---------------------------
     if (g_menuView == VIEW_ROSTER) {
-        int showCount = static_cast<int>(g_rivals.size());
-        if (showCount > 13) showCount = 13;
-        const float rowH = 0.030f;
-        const float totalH = headerH + showCount * rowH + 0.055f;
-        drawRect(x, y, w, totalH, 0x0F131CEC);
-        drawRect(x, y, w, headerH, 0x1E293BFF);
-        char rTitle[110];
-        std::snprintf(rTitle, sizeof(rTitle), "%s (v1.0) | %s",
-                      tr("RIVAIS & ABATES", "RIVALS & KILLS", "RIVALES Y BAJAS", "RIVAUX & KILLS", "RIVALEN & KILLS"),
-                      kAuthorTag);
-        drawText(rTitle, x + 0.012f, y + 0.010f, 0.019f, 0xFFFFFFFF, 0);
-        char sub[160];
-        std::snprintf(sub, sizeof(sub), "Pol:%d Gang:%d Op:%d Miss:%d %s:%d %s:%d",
-                      g_killsPolice, g_killsGangs[curTerr], g_killsIllegalOp, g_killsMission,
-                      tr("Loja", "Shop", "Tda", "Mag", "Lad"), g_killsShop,
-                      tr("Rua", "Str", "Cal", "Rue", "Str"), g_killsStreet);
-        drawText(sub, x + 0.012f, y + 0.042f, 0.0145f, 0x93C5FDFF, 0);
+        const int totalRivals = static_cast<int>(g_rivals.size());
+        if (g_rosterSel >= totalRivals) g_rosterSel = std::max(0, totalRivals - 1);
 
-        for (int i = 0; i < showCount; ++i) {
-            const auto& r = g_rivals[i];
-            float ry = y + headerH + 0.006f + i * rowH;
-            char row[180];
-            std::snprintf(row, sizeof(row), "[%s] %s - %s (Nv.%d | R:%d)",
-                          categoryLabel(r.category), r.name.c_str(), dynamicTitleForRival(r), r.rank, r.revenge);
-            drawText(row, x + 0.012f, ry, 0.0145f, categoryTitleColor(r.category), 0);
+        const int maxVisible = 9;
+        int startIdx = 0;
+        if (totalRivals > maxVisible) {
+            startIdx = clampInt(g_rosterSel - maxVisible / 2, 0, totalRivals - maxVisible);
         }
-        drawText(tr("Backspace: Voltar ao menu", "Backspace: Back to menu", "Backspace: Volver al menu", "Backspace: Retour au menu", "Backspace: Zurueck zum Menue"),
-                 x + 0.012f, y + totalH - 0.030f, 0.015f, 0x94A3B8FF, 0);
+        int visibleCount = std::min(maxVisible, totalRivals - startIdx);
+        const float rowH = 0.034f;
+        const float bodyH = (totalRivals == 0) ? 0.075f : (visibleCount * rowH + 0.014f);
+        const float totalH = headerH + bodyH + 0.036f;
+
+        drawRect(x, y, w, totalH, leonida::kColGlassBg);
+        char sub[140];
+        std::snprintf(sub, sizeof(sub), "%s: %d/%d | %s",
+                      tr("Rivais Ativos", "Active Rivals", "Rivales Activos", "Rivaux Actifs", "Aktive Rivalen"),
+                      countLiveRivals(), g_cfg.maxActiveNemeses,
+                      tr("Enter / A: Abrir Ficha Completa", "Enter / A: Open Full Dossier",
+                         "Enter / A: Abrir Ficha", "Enter / A: Ouvrir Fiche", "Enter / A: Akte Oeffnen"));
+        drawGlassMenuHeader(x, y, w,
+                            tr("DOSSIE DE RIVAIS — LEONIDA", "RIVALS DOSSIER — LEONIDA",
+                               "DOSSIER DE RIVALES", "DOSSIER DES RIVAUX", "RIVALEN-DOSSIER"),
+                            sub, leonida::kColNemesisHostile);
+
+        if (totalRivals == 0) {
+            leonida::drawClippedText(
+                tr("Nenhum Nemesis registrado ainda. Conflitos reais nas ruas criarao seus rivais!",
+                   "No Nemesis recorded yet. Real street conflicts will forge your rivals!",
+                   "Ningun Nemesis registrado aun. Los conflictos reales crearan rivales!",
+                   "Aucun Nemesis enregistre. Vos conflits creeront des rivaux!",
+                   "Noch kein Nemesis. Echte Konflikte erschaffen deine Rivalen!"),
+                x + 0.014f, y + headerH + 0.024f, 0.0132f, w - 0.028f, leonida::kColTextSecondary, 0, 0);
+        } else {
+            for (int vi = 0; vi < visibleCount; ++vi) {
+                int idx = startIdx + vi;
+                const auto& r = g_rivals[idx];
+                float ry = y + headerH + 0.006f + vi * rowH;
+                if (idx == g_rosterSel) {
+                    drawRect(x + 0.006f, ry, w - 0.012f, rowH - 0.003f, leonida::kColGlassRowSel);
+                    drawRect(x + 0.006f, ry, 0.0028f, rowH - 0.003f, categoryAccentColor(r.category));
+                }
+                const char* badge = (r.status == STATUS_DEAD)   ? "[X] "
+                                  : (r.status == STATUS_HUNTED) ? "[ALVO] "
+                                  : (idx == g_activeRivalIdx)   ? "[ATIVO] " : "";
+                char row[200];
+                std::snprintf(row, sizeof(row), "%s[%s] %s • %s (Nv.%d | R:%d%% | $%d)",
+                              badge, categoryLabelLang(lang, r.category), r.name.c_str(),
+                              dynamicTitleForRival(lang, r), r.rank, r.revenge, r.bountyDollars());
+                uint32_t col = (r.status == STATUS_DEAD) ? leonida::kColTextMuted : categoryTitleColor(r.category);
+                leonida::drawClippedText(row, x + 0.014f, ry + 0.006f, 0.0134f, w - 0.028f, col, 0, 0);
+            }
+        }
+        leonida::drawClippedText(
+            tr("Setas / D-Pad: Navegar  |  Enter / A: Inspecionar  |  Backspace / B: Voltar",
+               "Arrows / D-Pad: Navigate  |  Enter / A: Inspect  |  Backspace / B: Back",
+               "Flechas / D-Pad: Navegar  |  Enter / A: Ver  |  Backspace / B: Volver",
+               "Fleches / D-Pad: Naviguer  |  Enter / A: Voir  |  Backspace / B: Retour",
+               "Pfeile / D-Pad: Wahl  |  Enter / A: Akte  |  Backspace / B: Zurueck"),
+            x + 0.012f, y + totalH - 0.026f, 0.0118f, w - 0.024f, leonida::kColTextMuted, 0, 0);
         return;
     }
 
+    // ---- VIEW 2: FICHA COMPLETA DO RIVAL + HISTORICO RUST ------------------
+    if (g_menuView == VIEW_RIVAL_DETAIL) {
+        if (g_rosterSel < 0 || g_rosterSel >= static_cast<int>(g_rivals.size())) {
+            g_menuView = VIEW_ROSTER;
+            return;
+        }
+        const RivalProfile& r = g_rivals[g_rosterSel];
+        if (g_cachedHistoryNpcId != r.id) {
+            g_cachedHistoryNpcId = r.id;
+            g_cachedRivalHistory = g_core.fetchRivalHistory(r.id, 4);
+        }
+
+        const float detailW = w + 0.035f;
+        const int histLines = std::max(1, static_cast<int>(g_cachedRivalHistory.size()));
+        const float totalH  = headerH + 0.165f + histLines * 0.022f + 3 * 0.033f + 0.040f;
+        uint32_t accent     = categoryAccentColor(r.category);
+
+        drawRect(x, y, detailW, totalH, leonida::kColGlassBg);
+        std::string hTitle = r.name + " • " + dynamicTitleForRival(lang, r);
+        std::string hSub   = r.faction + " (" + territoryName(r.territory) + ") | " +
+                             rankLabelLang(lang, r.category, r.rank) + " | " +
+                             temperamentLabelLang(lang, r.temperament);
+        drawGlassMenuHeader(x, y, detailW, hTitle, hSub, accent);
+
+        float cy = y + headerH + 0.010f;
+        char stats1[180];
+        std::snprintf(stats1, sizeof(stats1), "Nv.%d/4  |  %s: %d%%  |  %s: %d  |  %s: %d  |  %s: %d  |  Bounty: $%d",
+                      r.rank,
+                      tr("Rancor", "Grudge", "Rencor", "Rancune", "Groll"), r.revenge,
+                      tr("Encontros", "Clashes", "Encuentros", "Rencontres", "Kämpfe"), r.encounters,
+                      tr("Cicatrizes", "Scars", "Cicatrices", "Cicatrices", "Narben"), r.scars,
+                      tr("Vitorias", "Kills on You", "Victorias", "Victoires", "Siege"), r.killsOnPlayer,
+                      r.bountyDollars());
+        leonida::drawClippedText(stats1, x + 0.012f, cy, 0.0128f, detailW - 0.024f, leonida::kColUsedCars, 0, 0);
+        cy += 0.026f;
+
+        std::string tacLine = std::string(tr("Tatica Adaptada: ", "Adapted Tactic: ", "Tactica Adaptada: ", "Tactique Adaptee: ", "Angepasste Taktik: ")) +
+                              tacticSummaryForRival(lang, r);
+        leonida::drawClippedText(tacLine, x + 0.012f, cy, 0.0128f, detailW - 0.024f, categoryTitleColor(r.category), 0, 0);
+        cy += 0.024f;
+
+        leonida::drawClippedText(memoryLineForRival(lang, r), x + 0.012f, cy, 0.0122f, detailW - 0.024f, leonida::kColTextSecondary, 0, 0);
+        cy += 0.028f;
+
+        // Historico cronologico real vindo do nemesis_core.dll (Rust)
+        leonida::drawClippedText(
+            tr("Historico no Motor Nemesis (Rust):", "Nemesis Core History (Rust):",
+               "Historial del Motor (Rust):", "Historique Moteur (Rust):", "Nemesis-Kern Verlauf (Rust):"),
+            x + 0.012f, cy, 0.0122f, detailW - 0.024f, leonida::kColNemesisAlly, 0, 0);
+        cy += 0.022f;
+
+        if (g_cachedRivalHistory.empty()) {
+            leonida::drawClippedText(
+                tr("• Sem entradas detalhadas registradas ainda.", "• No detailed entries logged yet.",
+                   "• Sin entradas aun.", "• Aucun historique.", "• Noch keine Eintraege."),
+                x + 0.016f, cy, 0.0116f, detailW - 0.030f, leonida::kColTextMuted, 0, 0);
+            cy += 0.022f;
+        } else {
+            for (const auto& hl : g_cachedRivalHistory) {
+                leonida::drawClippedText("• " + hl, x + 0.016f, cy, 0.0116f, detailW - 0.030f, leonida::kColTextSecondary, 0, 0);
+                cy += 0.022f;
+            }
+        }
+        cy += 0.010f;
+
+        std::string actions[3];
+        actions[0] = (r.status == STATUS_HUNTED)
+            ? tr("Desmarcar Alvo de Caca Prioritaria", "Unmark Priority Hunt Target", "Desmarcar Objetivo de Caza", "Retirer Cible de Chasse", "Jagdziel aufheben")
+            : tr("Marcar como Alvo de Caca na Zona", "Mark as Priority Hunt Target", "Marcar como Objetivo de Caza", "Marquer comme Cible de Chasse", "Als Jagdziel markieren");
+        actions[1] = tr("Negociar Tregua Individual (-35% Rancor)", "Negotiate Personal Truce (-35% Grudge)",
+                        "Negociar Tregua Individual (-35% Rencor)", "Negocier Treve (-35% Rancune)", "Persoenliche Waffenruhe (-35%)");
+        actions[2] = tr("Arquivar / Remover Rival do Dossie", "Archive / Remove Rival from Dossier",
+                        "Archivar / Eliminar Rival", "Archiver / Retirer du Dossier", "Rivalen aus Dossier entfernen");
+
+        for (int a = 0; a < 3; ++a) {
+            if (a == g_detailActionSel) {
+                drawRect(x + 0.008f, cy, detailW - 0.016f, 0.030f, leonida::kColGlassRowSel);
+                drawRect(x + 0.008f, cy, 0.0028f, 0.030f, accent);
+            }
+            leonida::drawClippedText(actions[a], x + 0.016f, cy + 0.005f, 0.0134f, detailW - 0.032f, leonida::kColTextPrimary, 0, 0);
+            cy += 0.033f;
+        }
+
+        leonida::drawClippedText(
+            tr("Enter / A: Executar Acao  |  Backspace / B: Voltar a Lista",
+               "Enter / A: Execute Action  |  Backspace / B: Back to Roster",
+               "Enter / A: Ejecutar  |  Backspace / B: Volver",
+               "Enter / A: Executer  |  Backspace / B: Retour",
+               "Enter / A: Ausfuehren  |  Backspace / B: Zurueck"),
+            x + 0.012f, y + totalH - 0.026f, 0.0118f, detailW - 0.024f, leonida::kColTextMuted, 0, 0);
+        return;
+    }
+
+    // ---- VIEW 3: REPUTACAO, CALOR DAS ZONAS & ALIADOS ----------------------
+    if (g_menuView == VIEW_REPUTATION) {
+        const float totalH = headerH + 0.305f;
+        drawRect(x, y, w, totalH, leonida::kColGlassBg);
+        drawGlassMenuHeader(x, y, w,
+                            tr("REPUTACAO, ZONAS & ALIADOS", "REPUTATION, ZONES & ALLIES",
+                               "REPUTACION, ZONAS Y ALIADOS", "REPUTATION, ZONES & ALLIES", "RUF, ZONEN & VERBUENDETE"),
+                            tr("Impacto das suas escolhas pelas ruas de Leonida", "Impact of your street choices across Leonida",
+                               "Impacto de tus decisiones en Leonida", "Impact de vos choix a Leonida", "Einfluss deiner Taten in Leonida"),
+                            g_honor >= 0 ? leonida::kColHonorGood : leonida::kColHonorBad);
+
+        float cy = y + headerH + 0.014f;
+        drawHonorMeterBar(x + 0.014f, cy, w - 0.028f, g_honor, lang);
+        cy += 0.036f;
+
+        bool legendNow = g_cfg.livingLegend && (g_killsGangs[curTerr] >= 4 || g_killsPolice >= 4 || g_honor <= -40);
+        std::string legTxt = std::string(tr("Status Lenda Viva: ", "Living Legend Effect: ", "Efecto Leyenda Viva: ", "Effet Legende Vivante: ", "Lebende-Legende-Effekt: ")) +
+                             (legendNow ? tr("ATIVO (NPCs temem sua infamia)", "ACTIVE (NPCs fear your infamy)", "ACTIVO", "ACTIF", "AKTIV")
+                                        : tr("Inativo (exige alta infamia)", "Inactive (requires high infamy)", "Inactivo", "Inactif", "Inaktiv"));
+        leonida::drawClippedText(legTxt, x + 0.014f, cy, 0.0126f, w - 0.028f,
+                                 legendNow ? leonida::kColHonorBad : leonida::kColTextSecondary, 0, 0);
+        cy += 0.028f;
+
+        int activeAllies = 0;
+        for (const auto& a : g_allies) if (a.friendship >= 60) ++activeAllies;
+        char allyLine[160];
+        std::snprintf(allyLine, sizeof(allyLine), "%s: %d  |  %s: %d",
+                      tr("Aliados Ativos (Policia/Lojas)", "Active Allies (Police/Shops)", "Aliados Activos", "Allies Actifs", "Aktive Verbuendete"),
+                      activeAllies,
+                      tr("Lojas Bloqueadas", "Locked Shops", "Tiendas Bloqueadas", "Boutiques Bloquees", "Gesperrte Laeden"),
+                      static_cast<int>(g_bannedShopModels.size()));
+        leonida::drawClippedText(allyLine, x + 0.014f, cy, 0.0128f, w - 0.028f, leonida::kColNemesisAlly, 0, 0);
+        cy += 0.028f;
+
+        // Calor territorial das 5 gangues + VCPD + Submundo
+        for (int t = 0; t < 5; ++t) {
+            char zl[150];
+            std::snprintf(zl, sizeof(zl), "• %s (%s): %d %s",
+                          territoryName(t), territoryGangName(t), g_killsGangs[t],
+                          tr("baixas", "kills", "bajas", "pertes", "Kills"));
+            leonida::drawClippedText(zl, x + 0.016f, cy, 0.0120f, w - 0.032f,
+                                     (t == curTerr) ? leonida::kColTextPrimary : leonida::kColTextSecondary, 0, 0);
+            cy += 0.022f;
+        }
+        char polLine[160];
+        std::snprintf(polLine, sizeof(polLine), "• VCPD: %d  |  Op. Ilegais: %d  |  Lojas/Rua: %d/%d",
+                      g_killsPolice, g_killsIllegalOp, g_killsShop, g_killsStreet);
+        leonida::drawClippedText(polLine, x + 0.016f, cy, 0.0120f, w - 0.032f, leonida::kColPolice, 0, 0);
+        cy += 0.030f;
+
+        drawRect(x + 0.008f, cy, w - 0.016f, 0.031f, leonida::kColGlassRowSel);
+        drawRect(x + 0.008f, cy, 0.0028f, 0.031f, leonida::kColHonorGood);
+        leonida::drawClippedText(
+            tr("[Enter / A] Fazer Tregua Geral & Desbloquear Lojas",
+               "[Enter / A] Declare General Truce & Unlock Shops",
+               "[Enter / A] Tregua General y Desbloquear Tiendas",
+               "[Enter / A] Treve Generale & Debloquer Boutiques",
+               "[Enter / A] Allgemeine Waffenruhe & Laeden oeffnen"),
+            x + 0.016f, cy + 0.006f, 0.0132f, w - 0.032f, leonida::kColHonorGood, 0, 0);
+
+        leonida::drawClippedText(
+            tr("Backspace / B: Voltar ao Menu Principal", "Backspace / B: Back to Main Menu",
+               "Backspace / B: Volver", "Backspace / B: Retour", "Backspace / B: Zurueck"),
+            x + 0.012f, y + totalH - 0.026f, 0.0118f, w - 0.024f, leonida::kColTextMuted, 0, 0);
+        return;
+    }
+
+    // ---- VIEW 4: FEED DE LEONIDA (COM SCROLL) ------------------------------
     if (g_menuView == VIEW_FEED) {
-        int showCount = static_cast<int>(g_newsFeed.size());
-        if (showCount > 12) showCount = 12;
-        const float rowH = 0.031f;
-        const float totalH = headerH + (showCount > 0 ? showCount : 1) * rowH + 0.055f;
-        drawRect(x, y, w + 0.04f, totalH, 0x0F131CEC);
-        drawRect(x, y, w + 0.04f, headerH, 0x1E3A8AFF);
-        drawText(tr("FEED DE LEONIDA / DOSSIE (v1.0)", "LEONIDA FEED / DOSSIER (v1.0)", "FEED DE LEONIDA / DOSSIER (v1.0)", "FIL DE LEONIDA / DOSSIER (v1.0)", "LEONIDA-FEED / DOSSIER (v1.0)"),
-                 x + 0.012f, y + 0.010f, 0.0195f, 0xFFFFFFFF, 0);
-        drawText(tr("Ultimos eventos, promocoes, fugas e sucessoes", "Latest events, promotions, escapes & successions", "Ultimos eventos, ascensos, huidas y sucesiones", "Derniers evenements, promotions et successions", "Neueste Ereignisse, Aufstiege & Nachfolgen"),
-                 x + 0.012f, y + 0.042f, 0.0145f, 0xBFDBFEFF, 0);
+        const int totalNews = static_cast<int>(g_newsFeed.size());
+        const int maxRows = 10;
+        g_feedScroll = clampInt(g_feedScroll, 0, std::max(0, totalNews - maxRows));
+        int showCount = std::min(maxRows, totalNews - g_feedScroll);
+        const float rowH = 0.029f;
+        const float totalH = headerH + std::max(1, showCount) * rowH + 0.048f;
+
+        drawRect(x, y, w + 0.04f, totalH, leonida::kColGlassBg);
+        drawGlassMenuHeader(x, y, w + 0.04f,
+                            tr("FEED DE LEONIDA — HISTORICO VIVO", "LEONIDA FEED — LIVE CHRONICLE",
+                               "FEED DE LEONIDA", "FIL DE LEONIDA", "LEONIDA-CHRONIK"),
+                            tr("Promocoes, fugas, nocautes, poupados e sucessoes",
+                               "Promotions, escapes, knockouts, mercies & successions",
+                               "Ascensos, huidas, nocauts y sucesiones",
+                               "Promotions, fuites, KO et successions",
+                               "Aufstiege, Fluchten, KOs & Nachfolgen"),
+                            leonida::kColPolice);
 
         for (int i = 0; i < showCount; ++i) {
-            float ry = y + headerH + 0.006f + i * rowH;
-            drawText(g_newsFeed[i].c_str(), x + 0.012f, ry, 0.014f, 0xE5E7EBFF, 0);
+            float ry = y + headerH + 0.008f + i * rowH;
+            leonida::drawClippedText(g_newsFeed[g_feedScroll + i], x + 0.012f, ry, 0.0128f, w + 0.016f, leonida::kColTextSecondary, 0, 0);
         }
-        drawText(tr("Backspace: Voltar ao menu", "Backspace: Back to menu", "Backspace: Volver al menu", "Backspace: Retour au menu", "Backspace: Zurueck zum Menue"),
-                 x + 0.012f, y + totalH - 0.030f, 0.015f, 0x94A3B8FF, 0);
+        leonida::drawClippedText(
+            tr("Setas / D-Pad: Rolar  |  Backspace / B: Voltar", "Arrows / D-Pad: Scroll  |  Backspace / B: Back",
+               "Flechas / D-Pad: Desplazar  |  Backspace / B: Volver", "Fleches: Defiler  |  Backspace: Retour", "Pfeile: Scrollen  |  Backspace: Zurueck"),
+            x + 0.012f, y + totalH - 0.026f, 0.0118f, w, leonida::kColTextMuted, 0, 0);
         return;
     }
 
+    // ---- VIEW 5: CONFIGURACOES, IDIOMA & INI -------------------------------
     if (g_menuView == VIEW_SETTINGS) {
-        static const int kCfgCount = 9;
+        static constexpr int kCfgCount = 11;
         const char* onTxt  = tr("ON", "ON", "ON", "ON", "AN");
         const char* offTxt = tr("OFF", "OFF", "OFF", "OFF", "AUS");
-        std::string cfgItems[kCfgCount];
-        cfgItems[0] = std::string(tr("Idioma / Language: ", "Language / Idioma: ", "Idioma / Language: ", "Langue / Language: ", "Sprache / Language: ")) + languageName(g_cfgLanguage);
-        cfgItems[1] = std::string(tr("Preset Rapido: ", "Quick Preset: ", "Preset Rapido: ", "Preset Rapide: ", "Schnell-Preset: ")) + (g_cfgPresetFull ? tr("COMPLETO", "FULL", "COMPLETO", "COMPLET", "VOLL") : tr("LEVE", "LIGHT", "LIGERO", "LEGER", "LEICHT"));
-        cfgItems[2] = std::string(tr("Cartao ao Mirar (Name Card): ", "Name Card on Target: ", "Tarjeta al Apuntar: ", "Carte d'Identite (Visee): ", "Ziel-Infokarte (Name Card): ")) + (g_cfgNameCard ? onTxt : offTxt);
-        cfgItems[3] = std::string(tr("Emboscadas Automaticas: ", "Auto Ambushes: ", "Emboscadas Automaticas: ", "Embuscades Automatiques: ", "Auto-Hinterhalte: ")) + (g_cfgAutoAmbushes ? onTxt : offTxt);
-        cfgItems[4] = std::string(tr("Policia Nemesis (2+ Estrelas): ", "Police Nemesis (2+ Stars): ", "Policia Nemesis (2+ Estrellas): ", "Police Nemesis (2+ Etoiles): ", "Polizei-Nemesis (2+ Sterne): ")) + (g_cfgPoliceNemesis ? onTxt : offTxt);
-        cfgItems[5] = std::string(tr("Operacoes Ilegais (3 NPCs) & Missoes: ", "Illegal Ops (3 NPCs) & Missions: ", "Op. Ilegales (3 NPCs) y Misiones: ", "Ops Illegales (3 PNJ) & Missions: ", "Illegale Ops (3 NPCs) & Missionen: ")) + (g_cfgOpsAndMissions ? onTxt : offTxt);
-        cfgItems[6] = std::string(tr("Lojas & Civis de Rua: ", "Shops & Street Civilians: ", "Tiendas y Civiles de Calle: ", "Magasins & Civils: ", "Laeden & Strassenzivilisten: ")) + (g_cfgShopsAndStreet ? onTxt : offTxt);
-        cfgItems[7] = std::string(tr("Moral / Fuga em Combate: ", "Combat Morale / Flee: ", "Moral / Huida en Combate: ", "Moral / Fuite en Combat: ", "Kampfmoral / Flucht: ")) + (g_cfgCombatMorale ? onTxt : offTxt);
-        cfgItems[8] = tr("Recarregar nemesis_config.ini", "Reload nemesis_config.ini", "Recargar nemesis_config.ini", "Recharger nemesis_config.ini", "nemesis_config.ini neu laden");
+        std::string cfgItems[kCfgCount] = {
+            std::string(tr("Idioma / Language: ", "Language: ", "Idioma: ", "Langue: ", "Sprache: ")) + languageName(lang),
+            std::string(tr("Preset Rapido: ", "Quick Preset: ", "Preset Rapido: ", "Preset Rapide: ", "Schnell-Preset: ")) +
+                (g_cfg.presetFull ? tr("COMPLETO", "FULL", "COMPLETO", "COMPLET", "VOLL") : tr("LEVE", "LIGHT", "LIGERO", "LEGER", "LEICHT")),
+            std::string(tr("Cartao ao Mirar (Name Card): ", "Name Card on Aim: ", "Tarjeta al Apuntar: ", "Carte de Visee: ", "Ziel-Infokarte: ")) + (g_cfg.nameCard ? onTxt : offTxt),
+            std::string(tr("Tags 3D no Mundo (Ligacao/Falas/KO): ", "3D World Tags (911/Taunts/KO): ", "Indicadores 3D: ", "Tags 3D Monde: ", "3D-Weltanzeigen: ")) + (g_cfg.worldPrompts3d ? onTxt : offTxt),
+            std::string(tr("Provocacao (T / LT+X): ", "Provocation (T / LT+X): ", "Provocacion (T / LT+X): ", "Provocation (T / LT+X): ", "Provokation (T / LT+X): ")) + (g_cfg.provokeEnabled ? onTxt : offTxt),
+            std::string(tr("Retornos Organicos Automaticos: ", "Organic Auto-Returns: ", "Retornos Organicos: ", "Retours Organiques: ", "Organische Rueckkehr: ")) + (g_cfg.autoAmbushes ? onTxt : offTxt),
+            std::string(tr("Policia Nemesis (2+ Estrelas): ", "Police Nemesis (2+ Stars): ", "Policia Nemesis (2+★): ", "Police Nemesis (2+★): ", "Polizei-Nemesis (2+★): ")) + (g_cfg.policeNemesis ? onTxt : offTxt),
+            std::string(tr("Submundo / Operacoes Ilegais: ", "Illegal Operations: ", "Operaciones Ilegales: ", "Operations Illegales: ", "Illegale Operationen: ")) + (g_cfg.opsAndMissions ? onTxt : offTxt),
+            std::string(tr("Lojas & Civis de Rua: ", "Shops & Street Civilians: ", "Tiendas y Civiles: ", "Magasins & Civils: ", "Laeden & Zivilisten: ")) + (g_cfg.shopsAndStreet ? onTxt : offTxt),
+            std::string(tr("Moral / Fuga em Combate: ", "Combat Morale / Flee: ", "Moral en Combate: ", "Moral en Combat: ", "Kampfmoral / Flucht: ")) + (g_cfg.combatMorale ? onTxt : offTxt),
+            tr("Recarregar nemesis_config.ini Agora", "Reload nemesis_config.ini Now", "Recargar nemesis_config.ini", "Recharger nemesis_config.ini", "nemesis_config.ini neu laden")
+        };
 
-        const float rowH = 0.035f;
-        const float totalH = headerH + kCfgCount * rowH + 0.050f;
-        drawRect(x, y, w, totalH, 0x0F131CEC);
-        drawRect(x, y, w, headerH, 0x0F766EFF);
-        drawText(tr("CONFIGURACOES & IDIOMA (v1.0)", "SETTINGS & LANGUAGE (v1.0)", "AJUSTES E IDIOMA (v1.0)", "PARAMETRES & LANGUE (v1.0)", "EINSTELLUNGEN & SPRACHE (v1.0)"),
-                 x + 0.012f, y + 0.010f, 0.0195f, 0xFFFFFFFF, 0);
-        drawText(tr("Alteracoes salvas automaticamente em background", "Changes auto-saved asynchronously in background", "Cambios guardados automaticamente en segundo plano", "Modifications sauvegardees automatiquement", "Aenderungen automatisch im Hintergrund gespeichert"),
-                 x + 0.012f, y + 0.042f, 0.0145f, 0xCCFBF1FF, 0);
+        const float rowH = 0.032f;
+        const float totalH = headerH + kCfgCount * rowH + 0.044f;
+        drawRect(x, y, w, totalH, leonida::kColGlassBg);
+        char sub[140];
+        std::snprintf(sub, sizeof(sub), "Menu: %s (LB+Down) | Provocar: %s +%d%% | Acalmar: %s -%d%%",
+                      vkKeyLabel(g_cfg.menuKeyVk), vkKeyLabel(g_cfg.provokeKeyVk), g_cfg.provokeStep,
+                      vkKeyLabel(g_cfg.defuseKeyVk), g_cfg.defuseStep);
+        drawGlassMenuHeader(x, y, w,
+                            tr("CONFIGURACOES & IDIOMA (v1.1)", "SETTINGS & LANGUAGE (v1.1)",
+                               "AJUSTES E IDIOMA (v1.1)", "PARAMETRES & LANGUE (v1.1)", "EINSTELLUNGEN & SPRACHE (v1.1)"),
+                            sub, leonida::kColHonorGood);
 
         for (int i = 0; i < kCfgCount; ++i) {
             float ry = y + headerH + 0.006f + i * rowH;
             if (i == g_settingsSel) {
-                drawRect(x + 0.006f, ry - 0.003f, w - 0.012f, rowH - 0.002f, 0x0D9488FF);
+                drawRect(x + 0.006f, ry, w - 0.012f, rowH - 0.003f, leonida::kColGlassRowSel);
+                drawRect(x + 0.006f, ry, 0.0028f, rowH - 0.003f, leonida::kColHonorGood);
             }
-            drawText(cfgItems[i].c_str(), x + 0.014f, ry + 0.003f, 0.0158f, 0xFFFFFFFF, 0);
+            leonida::drawClippedText(cfgItems[i], x + 0.014f, ry + 0.005f, 0.0136f, w - 0.028f, leonida::kColTextPrimary, 0, 0);
         }
-        drawText(tr("Enter: Alternar | Backspace: Voltar", "Enter: Toggle | Backspace: Back", "Enter: Cambiar | Backspace: Volver", "Enter: Basculer | Backspace: Retour", "Enter: Umschalten | Backspace: Zurueck"),
-                 x + 0.012f, y + totalH - 0.028f, 0.0145f, 0x94A3B8FF, 0);
+        leonida::drawClippedText(
+            tr("Enter / A: Alternar  |  Backspace / B: Voltar", "Enter / A: Toggle  |  Backspace / B: Back",
+               "Enter / A: Cambiar  |  Backspace / B: Volver", "Enter / A: Basculer  |  Backspace / B: Retour", "Enter / A: Umschalten  |  Backspace / B: Zurueck"),
+            x + 0.012f, y + totalH - 0.026f, 0.0118f, w - 0.024f, leonida::kColTextMuted, 0, 0);
         return;
     }
 
-    static const int kItemCount = 13;
-    std::string items[kItemCount];
-    items[0]  = std::string(tr("Emboscada de Gangue (", "Gang Ambush (", "Emboscada de Banda (", "Embuscade de Gang (", "Gang-Hinterhalt (")) + territoryGangName(curTerr) + ")";
-    items[1]  = tr("Emboscada de Operacao Ilegal (Kolt/Guardia/PTT...)", "Illegal Op Ambush (Kolt/Guardia/PTT...)", "Emboscada de Op. Ilegal (Kolt/Guardia/PTT...)", "Embuscade Op. Illegale (Kolt/Guardia/PTT...)", "Illegal-Op-Hinterhalt (Kolt/Guardia/PTT...)");
-    items[2]  = tr("Vinganca de NPC de Missao / Historia", "Mission / Story NPC Revenge", "Venganza de NPC de Mision / Historia", "Vengeance PNJ Mission / Histoire", "Missions- / Story-NPC Rache");
-    items[3]  = tr("Cacada Policial Nemesis (VCPD / SWAT)", "Police Nemesis Hunt (VCPD / SWAT)", "Caza Policial Nemesis (VCPD / SWAT)", "Chasse Policiere Nemesis (VCPD / SWAT)", "Polizei-Nemesis Jagd (VCPD / SWAT)");
-    items[4]  = tr("Vinganca de Lojas / Civis de Rua", "Shops / Street Civilians Revenge", "Venganza de Tiendas / Civiles", "Vengeance Magasins / Civils", "Laeden / Strassenzivilisten Rache");
-    items[5]  = tr("Ativar Nemesis em NPC do Mapa (Proximo)", "Promote Nearest Map NPC to Nemesis", "Activar Nemesis en NPC del Mapa", "Promouvoir PNJ Proche en Nemesis", "Naechsten Karten-NPC zu Nemesis machen");
-    items[6]  = tr("Lista de Rivais & Contagem de Abates", "Rivals Roster & Kill Counters", "Lista de Rivales y Bajas", "Liste des Rivaux & Eliminations", "Rivalenliste & Kill-Zaehler");
-    items[7]  = tr("Feed de Leonida (Noticias & Dossie)", "Leonida Feed (News & Dossier)", "Feed de Leonida (Noticias y Dossier)", "Fil de Leonida (Actus & Dossier)", "Leonida-Feed (News & Dossier)");
-    items[8]  = tr("Configuracoes, Presets & Idioma", "Settings, Presets & Language", "Ajustes, Presets e Idioma", "Parametres, Presets & Langue", "Einstellungen, Presets & Sprache");
-    items[9]  = tr("Promover Rival / Simular Evolucao", "Promote Rival / Simulate Evolution", "Promover Rival / Simular Evolucion", "Promouvoir Rival / Simuler Evolution", "Rivalen Befoerdern / Entwicklung");
-    items[10] = tr("Tregua / Redencao (Esfriar Faccoes & Lojas)", "Truce / Redemption (Cool Factions & Shops)", "Tregua / Redencion (Calmar Bandas y Tiendas)", "Treve / Redemption (Apaiser Factions & Boutiques)", "Waffenruhe / Erloesung (Fraktionen & Laeden)");
-    items[11] = tr("Limpar Rival Ativo + Salvar", "Clear Active Rival + Save", "Limpiar Rival Activo + Guardar", "Effacer Rival Actif + Sauvegarder", "Aktiven Rivalen Loeschen + Speichern");
-    items[12] = g_confirmReset
-        ? tr("CONFIRMAR RESET? (Aperte Enter de novo)", "CONFIRM RESET? (Press Enter again)", "CONFIRMAR RESET? (Pulsa Enter otra vez)", "CONFIRMER RESET? (Appuyez sur Enter)", "RESET BESTAETIGEN? (Enter druecken)")
-        : tr("Resetar Ranking e Memoria", "Reset Ranking & Memory", "Reiniciar Ranking y Memoria", "Reinitialiser Classement & Memoire", "Rangliste & Speicher Zuruecksetzen");
+    // ---- VIEW 6: SIMULADOR & FERRAMENTAS (SANDBOX / DEBUG) -----------------
+    if (g_menuView == VIEW_SANDBOX) {
+        static constexpr int kSbCount = 9;
+        std::string sbItems[kSbCount] = {
+            tr("Promover NPC Real Mais Proximo a Nemesis", "Promote Nearest Loaded NPC to Nemesis",
+               "Promover NPC Cercano a Nemesis", "Promouvoir PNJ Proche en Nemesis", "Naechsten NPC zu Nemesis machen"),
+            std::string(tr("Testar Emboscada de Gangue (", "Test Gang Ambush (", "Probar Emboscada (", "Tester Embuscade (", "Gang-Hinterhalt (")) + territoryGangName(curTerr) + ")",
+            tr("Testar Emboscada do Submundo / Op. Ilegal", "Test Illegal Op Ambush", "Probar Emboscada Op. Ilegal", "Tester Op. Illegale", "Illegal-Op-Hinterhalt"),
+            tr("Testar Cacada Policial Nemesis (VCPD/SWAT)", "Test Police Nemesis Hunt", "Probar Caza Policial", "Tester Chasse VCPD", "Polizei-Nemesis testen"),
+            tr("Testar Vinganca de Lojas / Civis", "Test Shop / Civilian Revenge", "Probar Venganza Civil", "Tester Vengeance Civile", "Zivilisten-Rache testen"),
+            tr("Simular Evolucao (+1 Nivel no Rival Topo)", "Simulate Promotion (+1 Rank Top Rival)", "Simular Ascenso (+1 Nivel)", "Simuler Promotion (+1 Niv.)", "Befoerderung simulieren (+1)"),
+            tr("Carregar Elenco Demonstrativo (5 Rivais)", "Load Demo Roster (5 Rivals)", "Cargar Elenco Demo (5 Rivales)", "Charger 5 Rivaux Demo", "5 Demo-Rivalen laden"),
+            tr("Liberar Rival Ativo + Salvar Agora", "Clear Active Rival + Save Now", "Liberar Rival Activo + Guardar", "Liberer Rival Actif + Sauver", "Aktiven Rivalen loeschen + Speichern"),
+            g_confirmReset
+                ? tr("CONFIRMAR RESET TOTAL? (Aperte Enter/A)", "CONFIRM FULL RESET? (Press Enter/A)", "CONFIRMAR RESET? (Enter/A)", "CONFIRMER RESET? (Enter/A)", "RESET BESTAETIGEN? (Enter/A)")
+                : tr("Resetar Dossie, Honra e Memoria", "Reset Dossier, Honor & Memory", "Reiniciar Dossier y Memoria", "Reinitialiser Dossier & Memoire", "Dossier & Speicher zuruecksetzen")
+        };
 
-    const float rowH = 0.032f;
-    const float totalH = headerH + kItemCount * rowH + 0.050f;
+        const float rowH = 0.032f;
+        const float totalH = headerH + kSbCount * rowH + 0.044f;
+        drawRect(x, y, w, totalH, leonida::kColGlassBg);
+        drawGlassMenuHeader(x, y, w,
+                            tr("SIMULADOR & FERRAMENTAS", "SANDBOX & DEBUG TOOLS",
+                               "SIMULADOR Y HERRAMIENTAS", "SIMULATEUR & OUTILS", "SANDBOX & WERKZEUGE"),
+                            tr("Ferramentas opcionais de teste (separadas do modo organico)",
+                               "Optional test tools (kept separate from organic play)",
+                               "Herramientas opcionales de prueba", "Outils optionnels de test", "Optionale Testwerkzeuge"),
+                            leonida::kColTurfWars);
 
-    drawRect(x, y, w, totalH, 0x0F131CE8);
-    drawRect(x, y, w, headerH, 0x7F1D1DFF);
-    drawText(kAuthorFull, x + 0.012f, y + 0.009f, 0.0195f, 0xFFFFFFFF, 0);
-    char terrLine[150];
-    std::snprintf(terrLine, sizeof(terrLine), "%s: %s | Pol:%d Op:%d Miss:%d",
-                  tr("Zona", "Zone", "Zona", "Zone", "Zone"),
-                  territoryName(curTerr), g_killsPolice, g_killsIllegalOp, g_killsMission);
-    drawText(terrLine, x + 0.012f, y + 0.042f, 0.015f, 0xFCA5A5FF, 0);
-
-    for (int i = 0; i < kItemCount; ++i) {
-        float ry = y + headerH + 0.006f + i * rowH;
-        if (i == g_selected) {
-            drawRect(x + 0.006f, ry - 0.003f, w - 0.012f, rowH - 0.002f,
-                     (i == 12 && g_confirmReset) ? 0xB91C1CFF : 0xDC2626FF);
+        for (int i = 0; i < kSbCount; ++i) {
+            float ry = y + headerH + 0.006f + i * rowH;
+            if (i == g_sandboxSel) {
+                uint32_t selBg = (i == 8 && g_confirmReset) ? 0x7F1D1DEE : leonida::kColGlassRowSel;
+                drawRect(x + 0.006f, ry, w - 0.012f, rowH - 0.003f, selBg);
+                drawRect(x + 0.006f, ry, 0.0028f, rowH - 0.003f, leonida::kColTurfWars);
+            }
+            leonida::drawClippedText(sbItems[i], x + 0.014f, ry + 0.005f, 0.0136f, w - 0.028f, leonida::kColTextPrimary, 0, 0);
         }
-        drawText(items[i].c_str(), x + 0.014f, ry + 0.003f, 0.0158f,
-                 (i == g_selected) ? 0xFFFFFFFF : 0xE5E7EBFF, 0);
+        leonida::drawClippedText(
+            tr("Enter / A: Executar  |  Backspace / B: Voltar", "Enter / A: Run  |  Backspace / B: Back",
+               "Enter / A: Ejecutar  |  Backspace / B: Volver", "Enter / A: Lancer  |  Backspace / B: Retour", "Enter / A: Start  |  Backspace / B: Zurueck"),
+            x + 0.012f, y + totalH - 0.026f, 0.0118f, w - 0.024f, leonida::kColTextMuted, 0, 0);
+        return;
     }
 
-    drawText(tr("F8: Fechar | Setas: Navegar | Enter: Selecionar", "F8: Close | Arrows: Navigate | Enter: Select", "F8: Cerrar | Flechas: Navegar | Enter: Elegir", "F8: Fermer | Fleches: Naviguer | Enter: Choisir", "F8: Schliessen | Pfeile: Navigieren | Enter: Wahl"),
-             x + 0.012f, y + totalH - 0.028f, 0.014f, 0x94A3B8FF, 0);
+    // ---- VIEW 0: MENU PRINCIPAL (CLEAN GTA VI GLASS) -----------------------
+    static constexpr int kMainCount = 5;
+    char dossieLabel[120];
+    std::snprintf(dossieLabel, sizeof(dossieLabel), "%s (%d/%d)",
+                  tr("Dossie de Rivais — Inspecionar, Cacar & Tregua",
+                     "Rivals Dossier — Inspect, Hunt & Truce",
+                     "Dossier de Rivales — Inspeccionar y Cazar",
+                     "Dossier des Rivaux — Inspecter & Chasser",
+                     "Rivalen-Dossier — Akten, Jagd & Waffenruhe"),
+                  countLiveRivals(), g_cfg.maxActiveNemeses);
+
+    std::string mainItems[kMainCount] = {
+        dossieLabel,
+        tr("Reputacao, Calor das Zonas & Aliados", "Reputation, Zone Heat & Allies",
+           "Reputacion, Zonas y Aliados", "Reputation, Zones & Allies", "Ruf, Zonen & Verbuendete"),
+        tr("Feed de Leonida (Cronicas & Eventos)", "Leonida Feed (Chronicle & Events)",
+           "Feed de Leonida (Eventos)", "Fil de Leonida (Evenements)", "Leonida-Feed (Ereignisse)"),
+        tr("Configuracoes, Idioma & INI", "Settings, Language & INI",
+           "Ajustes, Idioma e INI", "Parametres, Langue & INI", "Einstellungen, Sprache & INI"),
+        tr("Simulador & Ferramentas (Sandbox)", "Sandbox & Test Tools",
+           "Simulador y Herramientas", "Simulateur & Outils", "Sandbox & Testwerkzeuge")
+    };
+
+    const float rowH = 0.036f;
+    const float honorBoxH = 0.036f;
+    const float totalH = headerH + honorBoxH + kMainCount * rowH + 0.044f;
+
+    drawRect(x, y, w, totalH, leonida::kColGlassBg);
+    char zoneSub[150];
+    std::snprintf(zoneSub, sizeof(zoneSub), "%s: %s (%s)  |  %s",
+                  tr("Zona", "Zone", "Zona", "Zone", "Zone"),
+                  territoryName(curTerr), territoryGangName(curTerr),
+                  isPlayerProtectedByInteriorOrMission(me)
+                      ? tr("Protegido (Interior/Missao)", "Protected (Interior/Mission)", "Protegido", "Protege", "Geschuetzt")
+                      : tr("Mundo Aberto Ativo", "Free Roam Active", "Mundo Abierto", "Monde Ouvert", "Freies Spiel"));
+    drawGlassMenuHeader(x, y, w, kAuthorFull, zoneSub, leonida::kColNemesisHostile);
+
+    drawHonorMeterBar(x + 0.012f, y + headerH + 0.008f, w - 0.024f, g_honor, lang);
+
+    float listTop = y + headerH + honorBoxH + 0.006f;
+    for (int i = 0; i < kMainCount; ++i) {
+        float ry = listTop + i * rowH;
+        if (i == g_mainSel) {
+            drawRect(x + 0.006f, ry, w - 0.012f, rowH - 0.003f, leonida::kColGlassRowSel);
+            drawRect(x + 0.006f, ry, 0.0028f, rowH - 0.003f, leonida::kColNemesisHostile);
+        }
+        leonida::drawClippedText(mainItems[i], x + 0.014f, ry + 0.007f, 0.0144f, w - 0.028f, leonida::kColTextPrimary, 0, 0);
+    }
+
+    char footer[160];
+    std::snprintf(footer, sizeof(footer), "%s / LB+Down: %s  |  Setas/D-Pad  |  Enter/A",
+                  vkKeyLabel(g_cfg.menuKeyVk),
+                  tr("Fechar", "Close", "Cerrar", "Fermer", "Schliessen"));
+    leonida::drawClippedText(footer, x + 0.012f, y + totalH - 0.026f, 0.0118f, w - 0.024f, leonida::kColTextMuted, 0, 0);
 }
+
+// ---- Entrada de Teclado + Controle (VK_GAMEPAD_*) --------------------------
 
 static void onKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL, BOOL isUpNow) {
     if (isUpNow || !g_signatureValid) return;
-    if (key == VK_F8) {
+
+    if (static_cast<int>(key) == g_cfg.menuKeyVk) {
         g_menuOpen = !g_menuOpen;
         g_menuView = VIEW_MAIN;
         g_confirmReset = false;
+        if (!g_menuOpen && g_saveDirty) flushAllSavesNow();
         return;
     }
+
     if (!g_menuOpen) {
-        if (key == 0x54) { // Tecla T: Provocar NPC mirado ou proximo
+        if (static_cast<int>(key) == g_cfg.provokeKeyVk) {
             g_pendingProvoke = true;
-        } else if (key == 0x59) { // Tecla Y: Amenizar / acalmar NPC ate ficar de boa
+        } else if (static_cast<int>(key) == g_cfg.defuseKeyVk) {
             g_pendingDefuse = true;
         }
         return;
     }
 
-    if (g_menuView == VIEW_ROSTER || g_menuView == VIEW_FEED) {
-        if (key == VK_BACK || key == VK_ESCAPE || key == VK_RETURN) {
+    const bool navUp     = (key == VK_UP     || key == VK_GAMEPAD_DPAD_UP);
+    const bool navDown   = (key == VK_DOWN   || key == VK_GAMEPAD_DPAD_DOWN);
+    const bool navSelect = (key == VK_RETURN || key == VK_GAMEPAD_A);
+    const bool navBack   = (key == VK_BACK   || key == VK_ESCAPE || key == VK_GAMEPAD_B);
+
+    if (g_menuView == VIEW_ROSTER) {
+        int n = static_cast<int>(g_rivals.size());
+        if (navUp && n > 0) g_rosterSel = (g_rosterSel + n - 1) % n;
+        else if (navDown && n > 0) g_rosterSel = (g_rosterSel + 1) % n;
+        else if (navSelect && n > 0) {
+            g_detailActionSel = 0;
+            g_cachedHistoryNpcId = 0;
+            g_menuView = VIEW_RIVAL_DETAIL;
+        } else if (navBack) {
             g_menuView = VIEW_MAIN;
         }
         return;
     }
 
-    if (g_menuView == VIEW_SETTINGS) {
-        if (key == VK_UP) g_settingsSel = (g_settingsSel + 8) % 9;
-        else if (key == VK_DOWN) g_settingsSel = (g_settingsSel + 1) % 9;
-        else if (key == VK_BACK || key == VK_ESCAPE) g_menuView = VIEW_MAIN;
-        else if (key == VK_RETURN) g_pendingAction = 100 + g_settingsSel;
+    if (g_menuView == VIEW_RIVAL_DETAIL) {
+        if (navUp) g_detailActionSel = (g_detailActionSel + 2) % 3;
+        else if (navDown) g_detailActionSel = (g_detailActionSel + 1) % 3;
+        else if (navSelect) g_pendingAction = 300 + g_detailActionSel;
+        else if (navBack) g_menuView = VIEW_ROSTER;
         return;
     }
 
-    if (key == VK_UP) {
-        g_selected = (g_selected + 12) % 13;
-        g_confirmReset = false;
-    } else if (key == VK_DOWN) {
-        g_selected = (g_selected + 1) % 13;
-        g_confirmReset = false;
-    } else if (key == VK_BACK || key == VK_ESCAPE) {
+    if (g_menuView == VIEW_REPUTATION) {
+        if (navSelect) g_pendingAction = 400;
+        else if (navBack) g_menuView = VIEW_MAIN;
+        return;
+    }
+
+    if (g_menuView == VIEW_FEED) {
+        if (navUp && g_feedScroll > 0) --g_feedScroll;
+        else if (navDown) ++g_feedScroll;
+        else if (navBack) g_menuView = VIEW_MAIN;
+        return;
+    }
+
+    if (g_menuView == VIEW_SETTINGS) {
+        if (navUp) g_settingsSel = (g_settingsSel + 10) % 11;
+        else if (navDown) g_settingsSel = (g_settingsSel + 1) % 11;
+        else if (navSelect) g_pendingAction = 100 + g_settingsSel;
+        else if (navBack) g_menuView = VIEW_MAIN;
+        return;
+    }
+
+    if (g_menuView == VIEW_SANDBOX) {
+        if (navUp) { g_sandboxSel = (g_sandboxSel + 8) % 9; g_confirmReset = false; }
+        else if (navDown) { g_sandboxSel = (g_sandboxSel + 1) % 9; g_confirmReset = false; }
+        else if (navSelect) g_pendingAction = 200 + g_sandboxSel;
+        else if (navBack) { g_menuView = VIEW_MAIN; g_confirmReset = false; }
+        return;
+    }
+
+    // VIEW_MAIN
+    if (navUp) g_mainSel = (g_mainSel + 4) % 5;
+    else if (navDown) g_mainSel = (g_mainSel + 1) % 5;
+    else if (navBack) {
         g_menuOpen = false;
-        g_confirmReset = false;
-    } else if (key == VK_RETURN) {
-        g_pendingAction = g_selected;
+        if (g_saveDirty) flushAllSavesNow();
+    } else if (navSelect) {
+        g_pendingAction = g_mainSel;
+    }
+}
+
+// ---- Acoes de Menu & Ciclo de Vida -----------------------------------------
+
+static void applyPreset(bool fullMode) {
+    g_cfg.presetFull    = fullMode;
+    g_cfg.nameCard      = true;
+    g_cfg.policeNemesis = true;
+    g_cfg.combatMorale  = true;
+    if (fullMode) {
+        g_cfg.autoAmbushes   = true;
+        g_cfg.opsAndMissions = true;
+        g_cfg.shopsAndStreet = true;
+    } else {
+        g_cfg.autoAmbushes   = false;
+        g_cfg.opsAndMissions = true;
+        g_cfg.shopsAndStreet = false;
+    }
+    requestSave(false);
+    pushToast("CONFIG",
+              fullMode ? tr("Preset COMPLETO Ativado", "FULL Preset Enabled", "Preset COMPLETO", "Preset COMPLET", "VOLL-Preset")
+                       : tr("Preset LEVE Ativado", "LIGHT Preset Enabled", "Preset LIGERO", "Preset LEGER", "LEICHT-Preset"),
+              fullMode ? tr("Todos os retornos organicos ativos.", "All organic modules ON.", "Todos los modulos ON.", "Tous les modules ON.", "Alle Module AN.")
+                       : tr("Sem emboscadas automaticas.", "Auto-ambushes paused.", "Sin emboscadas auto.", "Sans embuscades auto.", "Ohne Auto-Hinterhalte."),
+              leonida::kColHonorGood, 2600, true);
+}
+
+static void promoteTopRivalManual() {
+    Ped me = PLAYER::PLAYER_PED_ID();
+    int curTerr = detectTerritoryFromCoords(ENTITY::GET_ENTITY_COORDS(me, TRUE));
+    int idx = (g_activeRivalIdx >= 0) ? g_activeRivalIdx : pickBestRivalIdx(CAT_GANG, curTerr);
+    if (idx < 0 && !g_rivals.empty()) idx = 0;
+    if (idx < 0 || idx >= static_cast<int>(g_rivals.size())) {
+        pushToast("CONFIG",
+                  tr("Dossie vazio", "Dossier is empty", "Dossier vacio", "Dossier vide", "Dossier leer"),
+                  tr("Promova um NPC proximo ou carregue o elenco demo.", "Promote a nearby NPC or load demo roster.",
+                     "Promueve un NPC cercano.", "Promouvez un PNJ proche.", "Befoerdere einen nahen NPC."),
+                  leonida::kColHonorBad, 2800, true);
+        return;
+    }
+    RivalProfile& r = g_rivals[idx];
+    r.rank = clampInt(r.rank + 1, 1, 4);
+    r.scars += 1;
+    r.revenge = clampInt(r.revenge + 15, 0, 100);
+    r.weaponKey = weaponForRival(r);
+    g_core.pushEvent(r, rankLabelLang(g_cfg.language, r.category, r.rank), "rancor", "Evolucao simulada no menu");
+    g_cachedHistoryNpcId = 0;
+    requestSave(false);
+    pushToast("CONFIG",
+              r.name + " -> " + rankLabelLang(g_cfg.language, r.category, r.rank),
+              "Bounty: $" + std::to_string(r.bountyDollars()),
+              categoryAccentColor(r.category), 2800, true);
+}
+
+static void resetAllMemory() {
+    clearActiveRival(false);
+    clearAllAllies();
+    g_provokedNpcs.clear();
+    g_pendingPoliceCalls.clear();
+    g_watchedCombatPeds.clear();
+    g_bannedShopModels.clear();
+    g_honor = 0;
+    g_cachedHistoryNpcId = 0;
+
+    initCleanRosterState();
+    if (!g_statePath.empty()) DeleteFileA(g_statePath.c_str());
+    if (!g_rosterPath.empty()) DeleteFileA(g_rosterPath.c_str());
+    if (!g_honorPath.empty()) DeleteFileA(g_honorPath.c_str());
+
+    g_core.resetEngine(20261223ull);
+    flushAllSavesNow();
+    g_confirmReset = false;
+
+    pushToast("CONFIG",
+              tr("Dossie & Memoria Resetados!", "Dossier & Memory Reset!", "Dossier Reiniciado!", "Dossier Reinitialise!", "Dossier Zurueckgesetzt!"),
+              tr("Sistema limpo e pronto para novos rivais organicos.", "Clean slate ready for new organic rivals.",
+                 "Listo para nuevos rivales.", "Pret pour de nouveaux rivaux.", "Bereit fuer neue Rivalen."),
+              leonida::kColHonorGood, 3400, true);
+}
+
+static void executePendingMenuAction(int act) {
+    if (act >= 0 && act < 10) {
+        switch (act) {
+            case 0: g_menuView = VIEW_ROSTER; break;
+            case 1: g_menuView = VIEW_REPUTATION; break;
+            case 2: g_menuView = VIEW_FEED; g_feedScroll = 0; break;
+            case 3: g_menuView = VIEW_SETTINGS; break;
+            case 4: g_menuView = VIEW_SANDBOX; g_confirmReset = false; break;
+            default: break;
+        }
+        return;
+    }
+
+    // VIEW_SETTINGS (100..110)
+    if (act >= 100 && act < 200) {
+        switch (act - 100) {
+            case 0:
+                g_cfg.language = (g_cfg.language + 1) % LANG_COUNT;
+                requestSave(false);
+                pushToast("CONFIG", languageName(g_cfg.language),
+                          tr("Idioma atualizado instantaneamente.", "Language updated instantly.",
+                             "Idioma actualizado.", "Langue mise a jour.", "Sprache aktualisiert."),
+                          leonida::kColHonorGood, 2400, true);
+                break;
+            case 1: applyPreset(!g_cfg.presetFull); break;
+            case 2: g_cfg.nameCard = !g_cfg.nameCard; writeNemesisIni(g_iniPath, g_cfg); requestSave(false); break;
+            case 3: g_cfg.worldPrompts3d = !g_cfg.worldPrompts3d; writeNemesisIni(g_iniPath, g_cfg); requestSave(false); break;
+            case 4: g_cfg.provokeEnabled = !g_cfg.provokeEnabled; writeNemesisIni(g_iniPath, g_cfg); requestSave(false); break;
+            case 5: g_cfg.autoAmbushes = !g_cfg.autoAmbushes; requestSave(false); break;
+            case 6: g_cfg.policeNemesis = !g_cfg.policeNemesis; requestSave(false); break;
+            case 7: g_cfg.opsAndMissions = !g_cfg.opsAndMissions; requestSave(false); break;
+            case 8: g_cfg.shopsAndStreet = !g_cfg.shopsAndStreet; requestSave(false); break;
+            case 9: g_cfg.combatMorale = !g_cfg.combatMorale; requestSave(false); break;
+            case 10:
+                loadNemesisIniFile(g_iniPath, g_cfg);
+                pushToast("CONFIG",
+                          tr("nemesis_config.ini recarregado!", "nemesis_config.ini reloaded!",
+                             "nemesis_config.ini recargado!", "nemesis_config.ini recharge!", "nemesis_config.ini neu geladen!"),
+                          std::string("Menu: ") + vkKeyLabel(g_cfg.menuKeyVk) + " | Max Nemesis: " + std::to_string(g_cfg.maxActiveNemeses),
+                          leonida::kColHonorGood, 3000, true);
+                break;
+            default: break;
+        }
+        return;
+    }
+
+    // VIEW_SANDBOX (200..208)
+    if (act >= 200 && act < 300) {
+        switch (act - 200) {
+            case 0: promoteNearestLoadedNpcManual(); break;
+            case 1: spawnRivalByCategory(CAT_GANG, false); break;
+            case 2: spawnRivalByCategory(CAT_ILLEGAL_OP, false); break;
+            case 3: spawnRivalByCategory(CAT_POLICE, false); break;
+            case 4: spawnRivalByCategory((g_killsShop >= g_killsStreet) ? CAT_SHOP : CAT_STREET, false); break;
+            case 5: promoteTopRivalManual(); break;
+            case 6: populateDemoRivals(); break;
+            case 7: clearActiveRival(true); flushAllSavesNow(); break;
+            case 8:
+                if (!g_confirmReset) {
+                    g_confirmReset = true;
+                } else {
+                    resetAllMemory();
+                }
+                break;
+            default: break;
+        }
+        return;
+    }
+
+    // VIEW_RIVAL_DETAIL (300..302)
+    if (act >= 300 && act < 400) {
+        if (g_rosterSel < 0 || g_rosterSel >= static_cast<int>(g_rivals.size())) return;
+        RivalProfile& r = g_rivals[g_rosterSel];
+        if (act == 300 && r.status != STATUS_DEAD) {
+            r.status = (r.status == STATUS_HUNTED) ? STATUS_ACTIVE : STATUS_HUNTED;
+            requestSave(false);
+            pushToast("CONFIG",
+                      r.name,
+                      (r.status == STATUS_HUNTED)
+                          ? tr("Marcado como Alvo Prioritario na zona dele!", "Marked as Priority Hunt Target!",
+                               "Marcado como Objetivo de Caza!", "Marque comme Cible Prioritaire!", "Als Jagdziel markiert!")
+                          : tr("Caca prioritaria desmarcada.", "Priority hunt cleared.",
+                               "Objetivo desmarcado.", "Cible retiree.", "Jagdziel aufgehoben."),
+                      leonida::kColUsedCars, 3000, true);
+        } else if (act == 301 && r.status != STATUS_DEAD) {
+            r.revenge = std::max(10, r.revenge - 35);
+            if (r.status == STATUS_HUNTED) r.status = STATUS_ACTIVE;
+            g_core.pushEvent(r, rankLabelLang(g_cfg.language, r.category, r.rank), "amenizado", "Tregua individual negociada");
+            g_cachedHistoryNpcId = 0;
+            requestSave(false);
+            pushToast("TREGUA",
+                      r.name + " — " + tr("Tregua Negociada", "Truce Negotiated", "Tregua Negociada", "Treve Negociee", "Waffenruhe"),
+                      tr("Rancor reduzido em -35%.", "Grudge lowered by -35%.", "Rencor -35%.", "Rancune -35%.", "Groll -35%."),
+                      leonida::kColHonorGood, 2800, true);
+        } else if (act == 302) {
+            if (g_rosterSel == g_activeRivalIdx) clearActiveRival(false);
+            else if (g_activeRivalIdx > g_rosterSel) --g_activeRivalIdx;
+            std::string removedName = r.name;
+            g_rivals.erase(g_rivals.begin() + g_rosterSel);
+            g_menuView = VIEW_ROSTER;
+            requestSave(false);
+            pushToast("CONFIG", removedName,
+                      tr("Arquivado e removido do dossie.", "Archived from dossier.", "Eliminado del dossier.", "Retire du dossier.", "Aus Dossier entfernt."),
+                      leonida::kColHonorGood, 2600, true);
+        }
+        return;
+    }
+
+    if (act == 400) {
+        performTruceAndRedemption();
     }
 }
 
 static void onUnload() {
+    // Sem locks nem threads destacadas: retorno instantaneo e seguro no hot-reload (Insert)
     clearActiveRival(false);
     clearAllAllies();
-    saveHonorFile();
-    coreSaveAll(true);
-    if (g_core.engine && g_core.shutdown) {
-        g_core.shutdown(g_core.engine);
-        g_core.engine = nullptr;
-    }
-    if (g_core.dll) {
-        FreeLibrary(g_core.dll);
-        g_core.dll = nullptr;
-    }
-    if (g_xinputDll) {
-        FreeLibrary(g_xinputDll);
-        g_xinputDll = nullptr;
-        g_xinputGetState = nullptr;
-    }
-    logLine("[NemesisMod] Descarregado com seguranca.");
+    flushAllSavesNow();
+    g_core.unload();
+    logLine("[NemesisMod] v1.1 descarregado com seguranca.");
 }
 
 static void scriptMain() {
     g_signatureValid = verifyAuthorIntegrity();
     if (!g_signatureValid) {
         logLine("[NemesisMod] ERRO CRITICO: assinatura de autoria adulterada!");
-        showNotification("Nemesis: binario adulterado! Use a versao oficial de LucVoid.");
         for (;;) { WAIT(1000); }
     }
-    logLine("[NemesisMod] Nemesis System v1.0 - by LucVoid (All Rights Reserved).");
-    bool coreOk = loadNemesisCore();
-    if (!g_statePath.empty()) {
-        size_t slash = g_statePath.find_last_of("\\/");
-        std::string baseDir = (slash != std::string::npos ? g_statePath.substr(0, slash + 1) : std::string());
-        g_honorPath = baseDir + "nemesis_honor.dat";
-        g_iniPath   = baseDir + "nemesis_config.ini";
-        loadHonorFile();
-        loadNemesisIni(true);
-    }
-    ULONGLONG bootNow = GetTickCount64();
+
+    logLine("[NemesisMod] Leonida Nemesis v1.1 - by LucVoid (All Rights Reserved).");
+    bool coreOk = loadNemesisCoreAndFiles();
+
+    ULONGLONG bootNow   = GetTickCount64();
     g_lastGangAmbushMs  = bootNow;
     g_lastOpAmbushMs    = bootNow;
     g_lastCivilAmbushMs = bootNow;
     g_lastDecayRealMs   = bootNow;
+
     if (!coreOk) {
-        pushNativePopup("LEONIDA NEMESIS", "Erro ao carregar nemesis_core.dll",
-                        "Verifique se nemesis_core.dll esta na pasta mods.",
-                        leonida::kColNemesisHostile, 3800, true);
+        pushToast("NEMESIS",
+                  "Erro ao carregar nemesis_core.dll",
+                  "Coloque nemesis_core.dll na pasta mods.",
+                  leonida::kColNemesisHostile, 4200, true);
     }
 
     for (;;) {
         if (g_pendingAction >= 0) {
             int act = g_pendingAction;
             g_pendingAction = -1;
-            if (act >= 100) {
-                switch (act - 100) {
-                    case 0: cycleLanguage(); break;
-                    case 1: applyPreset(!g_cfgPresetFull); break;
-                    case 2: g_cfgNameCard = !g_cfgNameCard; coreSaveAll(); break;
-                    case 3: g_cfgAutoAmbushes = !g_cfgAutoAmbushes; coreSaveAll(); break;
-                    case 4: g_cfgPoliceNemesis = !g_cfgPoliceNemesis; coreSaveAll(); break;
-                    case 5: g_cfgOpsAndMissions = !g_cfgOpsAndMissions; coreSaveAll(); break;
-                    case 6: g_cfgShopsAndStreet = !g_cfgShopsAndStreet; coreSaveAll(); break;
-                    case 7: g_cfgCombatMorale = !g_cfgCombatMorale; coreSaveAll(); break;
-                    case 8: loadNemesisIni(false); break;
-                    default: break;
-                }
-            } else {
-                switch (act) {
-                    case 0: spawnRivalByCategory(CAT_GANG, false); break;
-                    case 1: spawnRivalByCategory(CAT_ILLEGAL_OP, false); break;
-                    case 2: spawnRivalByCategory(CAT_MISSION, false); break;
-                    case 3: spawnRivalByCategory(CAT_POLICE, false); break;
-                    case 4: spawnRivalByCategory((g_killsShop >= g_killsStreet) ? CAT_SHOP : CAT_STREET, false); break;
-                    case 5: promoteLoadedMapNpcToActiveNemesis(false); break;
-                    case 6: g_menuView = VIEW_ROSTER; break;
-                    case 7: g_menuView = VIEW_FEED; break;
-                    case 8: g_menuView = VIEW_SETTINGS; g_settingsSel = 0; break;
-                    case 9: promoteTopRivalManual(); break;
-                    case 10: performTruceAndRedemption(); break;
-                    case 11:
-                        clearActiveRival(true);
-                        coreSaveAll(true);
-                        break;
-                    case 12:
-                        if (!g_confirmReset) {
-                            g_confirmReset = true;
-                            showNotification(tr(
-                                "Nemesis: Aperte Enter novamente para CONFIRMAR reset!",
-                                "Nemesis: Press Enter again to CONFIRM reset!",
-                                "Nemesis: Pulsa Enter otra vez para CONFIRMAR reset!",
-                                "Nemesis: Appuyez encore sur Enter pour CONFIRMER!",
-                                "Nemesis: Enter erneut druecken zum BESTAETIGEN!"
-                            ));
-                        } else {
-                            resetRankingAndMemory();
-                        }
-                        break;
-                    default: break;
-                }
-            }
+            executePendingMenuAction(act);
         }
 
         monitorWorldAndNemesis();

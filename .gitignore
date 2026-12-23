@@ -30,6 +30,7 @@ nemesis_roster.dat
 nemesis_honor.dat
 
 # Arquivos temporarios de IDE / OS
+/Microsoft/
 .vscode/
 .vs/
 *.user

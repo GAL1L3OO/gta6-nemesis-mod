@@ -1,11 +1,10 @@
 use crate::engine::NemesisEngine;
-use crate::model::RegistroNpcResultado;
 use crate::storage;
 use serde::Deserialize;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
-/// Campos de entrada para registro de NPC via JSON.
+/// Campos de entrada para registro/atualização de NPC via JSON.
 #[derive(Debug, Deserialize)]
 struct RegistroNpcEntrada {
     id: u64,
@@ -20,6 +19,13 @@ struct RegistroNpcEntrada {
     historico: Option<Vec<String>>,
 }
 
+fn cstring_segura(s: String) -> *mut c_char {
+    let limpo = s.replace('\0', " ");
+    CString::new(limpo)
+        .unwrap_or_else(|_| CString::new("{\"erro\":\"cstring\"}").unwrap())
+        .into_raw()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nemesis_init(seed: u64) -> *mut std::ffi::c_void {
     let engine = Box::new(NemesisEngine::novo(seed));
@@ -32,49 +38,73 @@ pub extern "C" fn nemesis_push_event_json(
     json: *const c_char,
 ) -> *mut c_char {
     if engine.is_null() || json.is_null() {
-        return CString::new("{\"erro\":\"engine ou json nulo\"}").unwrap().into_raw();
+        return cstring_segura("{\"erro\":\"engine ou json nulo\"}".to_string());
     }
 
     let json_str = unsafe { CStr::from_ptr(json).to_string_lossy().into_owned() };
 
-    // Parse com serde_json para suporte robusto a vírgulas, aspas escapadas, Unicode, etc.
     let evento: serde_json::Value = match serde_json::from_str(&json_str) {
         Ok(v) => v,
         Err(_) => {
-            return CString::new("{\"erro\":\"json invalido\"}").unwrap().into_raw();
+            return cstring_segura("{\"erro\":\"json invalido\"}".to_string());
         }
     };
 
-    let tipo = match evento.get("tipo").and_then(|v| v.as_str()) {
+    // Aceita tanto o schema Rust (tipo/alvo_id/detalhes) quanto o schema C++ (kind/npc_id/context)
+    let tipo = match evento
+        .get("tipo")
+        .or_else(|| evento.get("kind"))
+        .and_then(|v| v.as_str())
+    {
         Some(t) => t.to_string(),
         None => {
-            return CString::new("{\"erro\":\"campo tipo ausente\"}").unwrap().into_raw();
+            return cstring_segura("{\"erro\":\"campo tipo/kind ausente\"}".to_string());
         }
     };
-    let alvo_id = match evento.get("alvo_id").and_then(|v| v.as_u64()) {
+
+    let alvo_id = match evento
+        .get("alvo_id")
+        .or_else(|| evento.get("npc_id"))
+        .and_then(|v| v.as_u64())
+    {
         Some(a) => a,
         None => {
-            return CString::new("{\"erro\":\"campo alvo_id ausente ou invalido\"}")
-                .unwrap()
-                .into_raw();
+            return cstring_segura(
+                "{\"erro\":\"campo alvo_id/npc_id ausente ou invalido\"}".to_string(),
+            );
         }
     };
+
     let detalhes = evento
         .get("detalhes")
+        .or_else(|| evento.get("context"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
 
     let engine = unsafe { &mut *(engine as *mut NemesisEngine) };
+
+    // Se o C++ enviou nome/faccao/patente junto com o evento, sincroniza ou cria o NPC automaticamente
+    let nome_opt = evento.get("nome").or_else(|| evento.get("name")).and_then(|v| v.as_str());
+    let fac_opt = evento.get("faccao").or_else(|| evento.get("faction")).and_then(|v| v.as_str());
+    let pat_opt = evento.get("patente").or_else(|| evento.get("rank_label")).and_then(|v| v.as_str());
+    if nome_opt.is_some() || fac_opt.is_some() || pat_opt.is_some() {
+        engine.sincronizar_npc(
+            alvo_id,
+            nome_opt.unwrap_or("Rival"),
+            fac_opt.unwrap_or("Leonida"),
+            pat_opt.unwrap_or("Rival"),
+        );
+    }
+
     engine.push_event(&tipo, alvo_id, &detalhes);
 
-    // Retorna JSON com status de sucesso mais o estado do engine
-    let estado_json = storage::engine_para_json(engine);
-    let resultado = format!(
-        "{{\"status\":\"ok\",{}}}",
-        &estado_json[1..estado_json.len() - 1]
-    );
-    CString::new(resultado).unwrap().into_raw()
+    if let Some(npc) = engine.obter_npc(alvo_id) {
+        let npc_json = storage::npc_para_json(npc);
+        cstring_segura(format!("{{\"status\":\"ok\",\"npc\":{}}}", npc_json))
+    } else {
+        cstring_segura("{\"status\":\"ok\",\"npc\":null}".to_string())
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -83,7 +113,7 @@ pub extern "C" fn nemesis_register_npc(
     json: *const c_char,
 ) -> *mut c_char {
     if engine.is_null() || json.is_null() {
-        return CString::new("{\"erro\":\"engine ou json nulo\"}").unwrap().into_raw();
+        return cstring_segura("{\"erro\":\"engine ou json nulo\"}".to_string());
     }
 
     let json_str = unsafe { CStr::from_ptr(json).to_string_lossy().into_owned() };
@@ -91,8 +121,7 @@ pub extern "C" fn nemesis_register_npc(
     let entrada: RegistroNpcEntrada = match serde_json::from_str(&json_str) {
         Ok(v) => v,
         Err(e) => {
-            let erro = format!("{{\"erro\":\"json invalido: {}\"}}", e);
-            return CString::new(erro).unwrap().into_raw();
+            return cstring_segura(format!("{{\"erro\":\"json invalido: {}\"}}", e));
         }
     };
 
@@ -106,10 +135,43 @@ pub extern "C" fn nemesis_register_npc(
         entrada.reputacao,
         entrada.historico,
     );
+    if resultado.duplicado {
+        engine.sincronizar_npc(
+            entrada.id,
+            &entrada.nome,
+            &entrada.faccao,
+            &entrada.patente,
+        );
+    }
 
     let json_resultado = serde_json::to_string(&resultado)
         .unwrap_or_else(|e| format!("{{\"erro\":\"serializacao: {}\"}}", e));
-    CString::new(json_resultado).unwrap().into_raw()
+    cstring_segura(json_resultado)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nemesis_get_npc_json(
+    engine: *mut std::ffi::c_void,
+    npc_id: u64,
+) -> *mut c_char {
+    if engine.is_null() {
+        return cstring_segura("{\"erro\":\"engine nulo\"}".to_string());
+    }
+    let engine = unsafe { &*(engine as *mut NemesisEngine) };
+    match engine.obter_npc(npc_id) {
+        Some(npc) => cstring_segura(storage::npc_para_json(npc)),
+        None => cstring_segura("{\"erro\":\"nao_encontrado\"}".to_string()),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nemesis_decay(engine: *mut std::ffi::c_void) -> *mut c_char {
+    if engine.is_null() {
+        return cstring_segura("{\"erro\":\"engine nulo\"}".to_string());
+    }
+    let engine = unsafe { &mut *(engine as *mut NemesisEngine) };
+    engine.evoluir_reputacao();
+    cstring_segura("{\"status\":\"ok\"}".to_string())
 }
 
 #[unsafe(no_mangle)]
@@ -117,14 +179,13 @@ pub extern "C" fn nemesis_next_encounter_json(
     engine: *mut std::ffi::c_void,
 ) -> *mut c_char {
     if engine.is_null() {
-        return CString::new("{\"erro\":\"engine nulo\"}").unwrap().into_raw();
+        return cstring_segura("{\"erro\":\"engine nulo\"}".to_string());
     }
     let engine = unsafe { &mut *(engine as *mut NemesisEngine) };
     if let Some(id) = engine.proximo_encontro() {
-        let resultado = format!("{{\"proximo_encontro_id\":{}}}", id);
-        CString::new(resultado).unwrap().into_raw()
+        cstring_segura(format!("{{\"proximo_encontro_id\":{}}}", id))
     } else {
-        CString::new("{\"proximo_encontro_id\":null}").unwrap().into_raw()
+        cstring_segura("{\"proximo_encontro_id\":null}".to_string())
     }
 }
 
@@ -134,7 +195,7 @@ pub extern "C" fn nemesis_load(
     caminho: *const c_char,
 ) -> *mut c_char {
     if engine.is_null() || caminho.is_null() {
-        return CString::new("{\"erro\":\"engine ou caminho nulo\"}").unwrap().into_raw();
+        return cstring_segura("{\"erro\":\"engine ou caminho nulo\"}".to_string());
     }
 
     let caminho_str = unsafe { CStr::from_ptr(caminho).to_string_lossy().into_owned() };
@@ -143,14 +204,12 @@ pub extern "C" fn nemesis_load(
         Ok(loaded_engine) => {
             let engine = unsafe { &mut *(engine as *mut NemesisEngine) };
             *engine = loaded_engine;
-            let estado_json = storage::engine_para_json(engine);
-            let resultado = format!("{{\"status\":\"carregado\",{}}}", &estado_json[1..estado_json.len() - 1]);
-            CString::new(resultado).unwrap().into_raw()
+            cstring_segura(format!(
+                "{{\"status\":\"carregado\",\"npcs_count\":{}}}",
+                engine.npcs().len()
+            ))
         }
-        Err(e) => {
-            let resultado = format!("{{\"erro\":\"{}\"}}", e);
-            CString::new(resultado).unwrap().into_raw()
-        }
+        Err(e) => cstring_segura(format!("{{\"erro\":\"{}\"}}", e)),
     }
 }
 
@@ -160,16 +219,13 @@ pub extern "C" fn nemesis_save(
     caminho: *const c_char,
 ) -> *mut c_char {
     if engine.is_null() || caminho.is_null() {
-        return CString::new("{\"erro\":\"parametros nulos\"}").unwrap().into_raw();
+        return cstring_segura("{\"erro\":\"parametros nulos\"}".to_string());
     }
     let engine = unsafe { &*(engine as *mut NemesisEngine) };
     let caminho_str = unsafe { CStr::from_ptr(caminho).to_string_lossy().into_owned() };
     match storage::salvar_estado(engine, &caminho_str) {
-        Ok(()) => CString::new("{\"status\":\"salvo\"}").unwrap().into_raw(),
-        Err(e) => {
-            let resultado = format!("{{\"erro\":\"{}\"}}", e);
-            CString::new(resultado).unwrap().into_raw()
-        }
+        Ok(()) => cstring_segura("{\"status\":\"salvo\"}".to_string()),
+        Err(e) => cstring_segura(format!("{{\"erro\":\"{}\"}}", e)),
     }
 }
 

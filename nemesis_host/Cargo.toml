@@ -9,11 +9,3 @@ path = "src/main.rs"
 
 [dependencies]
 nemesis_bridge = { path = "../nemesis_bridge" }
-
-[profile.release]
-opt-level = 3
-panic = "abort"
-
-[profile.dev]
-opt-level = 0
-panic = "unwind"

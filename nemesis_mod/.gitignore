@@ -1,0 +1,28 @@
+# Build artifacts & compiled binaries (attached to GitHub Releases)
+build/
+out/
+*.asi
+*.dll
+*.exe
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.obj
+*.idb
+*.res
+
+# IDE / Editor / OS
+.vs/
+.vscode/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+.DS_Store
+Thumbs.db
+
+# Runtime save data & logs
+*.dat
+*.log
+leonida_realtor_model.txt

@@ -1,7 +1,6 @@
 use nemesis_core::engine::NemesisEngine;
 use nemesis_core::model::NpcRival;
 use nemesis_core::storage;
-use std::path::Path;
 
 fn main() {
     println!("=== Nemesis Simulator v0.1 ===");

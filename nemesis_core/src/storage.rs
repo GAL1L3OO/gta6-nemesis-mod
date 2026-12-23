@@ -1,5 +1,5 @@
 use crate::engine::NemesisEngine;
-use crate::model::{NpcRival, NemesisEvent};
+use crate::model::{NemesisEvent, NpcRival};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -9,14 +9,18 @@ use std::path::Path;
 #[derive(Debug, Serialize, Deserialize)]
 struct EstadoEngine {
     seed: u64,
+    #[serde(default)]
     time: u64,
+    #[serde(default)]
     rng_state: u64,
+    #[serde(default)]
     npcs: Vec<NpcRival>,
+    #[serde(default)]
     eventos: Vec<NemesisEvent>,
 }
 
 pub fn npc_para_json(npc: &NpcRival) -> String {
-    serde_json::to_string(npc).unwrap_or_else(|e| format!("{{erro:\"{}\"}}", e))
+    serde_json::to_string(npc).unwrap_or_else(|e| format!("{{\"erro\":\"{}\"}}", e))
 }
 
 pub fn engine_para_json(engine: &NemesisEngine) -> String {
@@ -27,7 +31,7 @@ pub fn engine_para_json(engine: &NemesisEngine) -> String {
         npcs: engine.npcs_json(),
         eventos: engine.eventos().to_vec(),
     };
-    serde_json::to_string(&estado).unwrap_or_else(|e| format!("{{erro:\"{}\"}}", e))
+    serde_json::to_string(&estado).unwrap_or_else(|e| format!("{{\"erro\":\"{}\"}}", e))
 }
 
 pub fn salvar_estado(engine: &NemesisEngine, caminho: &str) -> Result<(), String> {
@@ -39,20 +43,9 @@ pub fn salvar_estado(engine: &NemesisEngine, caminho: &str) -> Result<(), String
         f.write_all(json.as_bytes())
             .map_err(|e| format!("erro ao escrever: {}", e))?;
     }
-    // Rename é atômico no Windows quando origem e destino estão no mesmo volume
     fs::rename(&caminho_tmp, caminho)
         .map_err(|e| format!("erro ao renomear: {}", e))?;
     Ok(())
-}
-
-/// Faz parse de uma string JSON representando um NPC.
-fn npc_de_json(json: &str) -> Result<NpcRival, String> {
-    serde_json::from_str(json).map_err(|e| format!("erro ao fazer parse de NPC: {}", e))
-}
-
-/// Faz parse de uma string JSON representando um evento.
-fn evento_de_json(json: &str) -> Result<NemesisEvent, String> {
-    serde_json::from_str(json).map_err(|e| format!("erro ao fazer parse de evento: {}", e))
 }
 
 pub fn carregar_estado(caminho: &str) -> Result<NemesisEngine, String> {
@@ -70,31 +63,23 @@ pub fn carregar_estado(caminho: &str) -> Result<NemesisEngine, String> {
     let estado: EstadoEngine = serde_json::from_str(s)
         .map_err(|e| format!("erro ao fazer parse do estado: {}", e))?;
 
-    let mut engine = NemesisEngine::novo(estado.seed);
-    engine.set_rng_state(estado.rng_state);
-    // Nota: 'time' é ignorado propositalmente pois o engine controla seu próprio tempo
-
-    for npc in estado.npcs {
-        engine.adicionar_npc(npc);
-    }
-
-    for ev in estado.eventos {
-        engine.push_event(&ev.tipo, ev.alvo_id, &ev.detalhes);
-    }
-
-    Ok(engine)
+    Ok(NemesisEngine::restaurar_estado(
+        estado.seed,
+        estado.time,
+        estado.rng_state,
+        estado.npcs,
+        estado.eventos,
+    ))
 }
 
 pub fn evento_para_json(ev: &NemesisEvent) -> String {
-    serde_json::to_string(ev).unwrap_or_else(|e| format!("{{erro:\"{}\"}}", e))
+    serde_json::to_string(ev).unwrap_or_else(|e| format!("{{\"erro\":\"{}\"}}", e))
 }
 
-/// Serializa uma lista de NPCs para JSON array.
 pub fn npcs_para_json_array(npcs: &[NpcRival]) -> String {
-    serde_json::to_string(npcs).unwrap_or_else(|e| format!("[]"))
+    serde_json::to_string(npcs).unwrap_or_else(|_| "[]".to_string())
 }
 
-/// Deserializa um JSON array de NPCs.
 pub fn npcs_de_json_array(json: &str) -> Result<Vec<NpcRival>, String> {
     serde_json::from_str(json).map_err(|e| format!("erro ao fazer parse de array de NPCs: {}", e))
 }

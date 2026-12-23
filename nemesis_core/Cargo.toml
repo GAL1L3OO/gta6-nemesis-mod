@@ -8,6 +8,10 @@ name = "nemesis_core"
 crate-type = ["rlib", "cdylib"]
 
 [[bin]]
+name = "nemesis_core_cli"
+path = "src/main.rs"
+
+[[bin]]
 name = "nemesis_sim"
 path = "src/bin/nemesis_sim.rs"
 

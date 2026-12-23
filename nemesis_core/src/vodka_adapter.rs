@@ -1,4 +1,4 @@
-use crate::model::{NemesisEvent, NpcRival};
+use crate::model::NemesisEvent;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

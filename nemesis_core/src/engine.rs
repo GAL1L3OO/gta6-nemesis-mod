@@ -1,4 +1,6 @@
-use crate::model::{NpcRival, NemesisEvent, RegistroNpcResultado};
+use crate::model::{NemesisEvent, NpcRival, RegistroNpcResultado};
+
+const MAX_EVENTOS_ENGINE: usize = 256;
 
 struct Lcg {
     state: u64,
@@ -9,7 +11,8 @@ impl Lcg {
         Lcg { state: seed }
     }
     fn next_u64(&mut self) -> u64 {
-        self.state = self.state
+        self.state = self
+            .state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         self.state
@@ -50,6 +53,29 @@ impl NemesisEngine {
         }
     }
 
+    /// Restaura o estado completo a partir da persistência SEM reexecutar eventos
+    /// (evitando inflação duplicada de scores e histórico a cada load).
+    pub fn restaurar_estado(
+        seed: u64,
+        time: u64,
+        rng_state: u64,
+        npcs: Vec<NpcRival>,
+        mut events: Vec<NemesisEvent>,
+    ) -> Self {
+        if events.len() > MAX_EVENTOS_ENGINE {
+            let excesso = events.len() - MAX_EVENTOS_ENGINE;
+            events.drain(0..excesso);
+        }
+        let max_id = npcs.iter().map(|n| n.id).max().unwrap_or(999);
+        let mut engine = NemesisEngine::novo(seed);
+        engine.time = time;
+        engine.set_rng_state(rng_state);
+        engine.npcs = npcs;
+        engine.events = events;
+        engine.proximo_id_auto = max_id.saturating_add(1).max(1000);
+        engine
+    }
+
     /// Habilita ou desabilita o auto-registro de NPCs desconhecidos.
     pub fn set_auto_registro(&mut self, habilitado: bool) {
         self.auto_registro = habilitado;
@@ -65,6 +91,28 @@ impl NemesisEngine {
         self.npcs.push(npc);
     }
 
+    /// Busca um NPC pelo ID.
+    pub fn obter_npc(&self, id: u64) -> Option<&NpcRival> {
+        self.npcs.iter().find(|n| n.id == id)
+    }
+
+    /// Sincroniza metadados básicos (nome, facção, patente) ou cria o NPC caso ainda não exista.
+    pub fn sincronizar_npc(&mut self, id: u64, nome: &str, faccao: &str, patente: &str) {
+        if let Some(npc) = self.npcs.iter_mut().find(|n| n.id == id) {
+            if !nome.is_empty() {
+                npc.nome = nome.to_string();
+            }
+            if !faccao.is_empty() {
+                npc.faccao = faccao.to_string();
+            }
+            if !patente.is_empty() {
+                npc.patente = patente.to_string();
+            }
+            return;
+        }
+        let _ = self.registrar_npc(id, nome, faccao, patente, Some("ativo"), None, None);
+    }
+
     /// Registra um NPC com tratamento de IDs duplicados.
     /// Retorna RegistroNpcResultado com sucesso, id, mensagem e flag de duplicado.
     pub fn registrar_npc(
@@ -77,7 +125,6 @@ impl NemesisEngine {
         reputacao: Option<i32>,
         historico: Option<Vec<String>>,
     ) -> RegistroNpcResultado {
-        // Verifica se o ID já existe
         if self.npcs.iter().any(|n| n.id == id) {
             return RegistroNpcResultado {
                 sucesso: false,
@@ -103,7 +150,7 @@ impl NemesisEngine {
         }
 
         npc.adicionar_historico(&format!(
-            "[{}] cadastro: NPC {} registrado na facção {}",
+            "[{}] Origem: {} ({})",
             self.time, nome, faccao
         ));
 
@@ -117,16 +164,12 @@ impl NemesisEngine {
         }
     }
 
-    /// Resolve um ID de NPC: se o NPC existe, retorna seu ID.
-    /// Se não existe e auto_registro está habilitado, cria um NPC placeholder
-    /// e retorna o novo ID.
-    /// Se não existe e auto_registro está desabilitado, retorna None.
+    /// Resolve um ID de NPC ou cria placeholder se auto_registro estiver habilitado.
     pub fn resolver_ou_registrar_npc(
         &mut self,
         id_referenciado: u64,
         nome_sugerido: Option<&str>,
     ) -> Option<u64> {
-        // Verifica se já existe
         if self.npcs.iter().any(|n| n.id == id_referenciado) {
             return Some(id_referenciado);
         }
@@ -135,7 +178,6 @@ impl NemesisEngine {
             return None;
         }
 
-        // Auto-registro: cria NPC placeholder com ID gerado automaticamente
         let novo_id = self.proximo_id_auto;
         self.proximo_id_auto += 1;
 
@@ -168,7 +210,6 @@ impl NemesisEngine {
     }
 
     pub fn push_event(&mut self, tipo: &str, alvo_id: u64, detalhes: &str) {
-        // Se o alvo não existe e auto_registro está habilitado, registra automaticamente
         if !self.npcs.iter().any(|n| n.id == alvo_id) && self.auto_registro {
             self.resolver_ou_registrar_npc(alvo_id, None);
         }
@@ -181,31 +222,83 @@ impl NemesisEngine {
         };
         self.time += 1;
         self.events.push(ev);
+        if self.events.len() > MAX_EVENTOS_ENGINE {
+            let excesso = self.events.len() - MAX_EVENTOS_ENGINE;
+            self.events.drain(0..excesso);
+        }
 
         if let Some(npc) = self.npcs.iter_mut().find(|n| n.id == alvo_id) {
             match tipo {
-                "reputacao_positiva" => npc.respect_score = (npc.respect_score + 5).clamp(0, 100),
-                "medo" => npc.fear_score = (npc.fear_score + 5).clamp(0, 100),
-                "rancor" => npc.revenge_score = (npc.revenge_score + 10).clamp(0, 100),
-                "dano_grave" => {
-                    npc.revenge_score = (npc.revenge_score + 5).clamp(0, 100);
-                    npc.fear_score = (npc.fear_score + 3).clamp(0, 100);
-                    if !npc.cicatrizes.contains(&"ferida grave".to_string()) {
-                        npc.cicatrizes.push("ferida grave".to_string());
-                    }
+                "reputacao_positiva" | "amenizado" => {
+                    npc.respect_score = (npc.respect_score + 8).clamp(0, 100);
+                    npc.revenge_score = (npc.revenge_score - 12).clamp(0, 100);
+                }
+                "poupado" => {
+                    npc.respect_score = (npc.respect_score + 18).clamp(0, 100);
+                    npc.fear_score = (npc.fear_score + 20).clamp(0, 100);
+                    npc.revenge_score = (npc.revenge_score - 18).clamp(0, 100);
+                    npc.adicionar_traco_unico("divida_de_honra");
+                    npc.ultima_causa = "poupado".to_string();
+                }
+                "humilhado" => {
+                    npc.revenge_score = (npc.revenge_score + 35).clamp(0, 100);
+                    npc.fear_score = (npc.fear_score + 10).clamp(0, 100);
+                    npc.adicionar_traco_unico("humilhado");
+                    npc.status = "vingativo".to_string();
+                    npc.ultima_causa = "humilhado".to_string();
+                }
+                "medo" | "fuga" => {
+                    npc.fear_score = (npc.fear_score + 12).clamp(0, 100);
+                    npc.revenge_score = (npc.revenge_score + 8).clamp(0, 100);
+                    npc.adicionar_traco_unico("oportunista");
+                    npc.ultima_causa = "fuga".to_string();
+                }
+                "rancor" => {
+                    npc.revenge_score = (npc.revenge_score + 10).clamp(0, 100);
+                }
+                "matou_jogador" => {
+                    npc.revenge_score = (npc.revenge_score + 20).clamp(0, 100);
+                    npc.respect_score = (npc.respect_score + 15).clamp(0, 100);
+                    npc.fear_score = (npc.fear_score - 15).clamp(0, 100);
+                    npc.adicionar_traco_unico("matador_implacavel");
+                    npc.status = "vingativo".to_string();
+                    npc.ultima_causa = "vitoria_sobre_jogador".to_string();
+                }
+                "nocaute" | "dano_melee" => {
+                    npc.revenge_score = (npc.revenge_score + 14).clamp(0, 100);
+                    npc.fear_score = (npc.fear_score + 6).clamp(0, 100);
+                    npc.adicionar_cicatriz_unica("hematomas de briga");
+                    npc.adicionar_traco_unico("anti_melee");
                     npc.status = "ferido".to_string();
+                    npc.ultima_causa = "nocaute".to_string();
+                }
+                "atropelado" | "dano_veiculo" => {
+                    npc.revenge_score = (npc.revenge_score + 18).clamp(0, 100);
+                    npc.fear_score = (npc.fear_score + 8).clamp(0, 100);
+                    npc.adicionar_cicatriz_unica("sequela de atropelamento");
+                    npc.adicionar_traco_unico("cacador_motorizado");
+                    npc.status = "ferido".to_string();
+                    npc.ultima_causa = "veiculo".to_string();
+                }
+                "dano_grave" | "dano_tiro" => {
+                    npc.revenge_score = (npc.revenge_score + 12).clamp(0, 100);
+                    npc.fear_score = (npc.fear_score + 5).clamp(0, 100);
+                    npc.adicionar_cicatriz_unica("ferida grave");
+                    npc.adicionar_traco_unico("veterano_cobertura");
+                    npc.status = "ferido".to_string();
+                    npc.ultima_causa = "tiroteio".to_string();
+                }
+                "executado" | "morto" => {
+                    npc.status = "morto".to_string();
+                    npc.ultima_causa = "executado".to_string();
                 }
                 _ => {}
             }
-            npc.adicionar_historico(&format!(
-                "[{}] {}: {}",
-                self.time, tipo, detalhes
-            ));
+            npc.adicionar_historico(&format!("[{}] {}: {}", self.time, tipo, detalhes));
         }
     }
 
     pub fn proximo_encontro(&mut self) -> Option<u64> {
-        // Filtra apenas NPCs vivos (status != "morto")
         let vivos: Vec<(usize, &NpcRival)> = self
             .npcs
             .iter()
@@ -217,7 +310,6 @@ impl NemesisEngine {
             return None;
         }
 
-        // Encontra o NPC com a maior chave (revenge_score * 1000 + fear_score)
         let mut melhor_idx = 0;
         let mut melhor_chave = vivos[0].1.revenge_score * 1000 + vivos[0].1.fear_score;
 
@@ -227,7 +319,6 @@ impl NemesisEngine {
                 melhor_chave = chave;
                 melhor_idx = i;
             } else if chave == melhor_chave {
-                // Desempate determinístico usando self.rng
                 let sorteio = self.rng.range(0, 2);
                 if sorteio == 1 {
                     melhor_chave = chave;
@@ -252,8 +343,9 @@ impl NemesisEngine {
 
     pub fn adicionar_cicatriz(&mut self, npc_id: u64, descricao: &str) -> bool {
         if let Some(npc) = self.npcs.iter_mut().find(|n| n.id == npc_id) {
-            if !npc.cicatrizes.contains(&descricao.to_string()) {
-                npc.cicatrizes.push(descricao.to_string());
+            let ja_tinha = npc.cicatrizes.iter().any(|c| c == descricao);
+            if !ja_tinha {
+                npc.adicionar_cicatriz_unica(descricao);
                 npc.revenge_score = (npc.revenge_score + 5).clamp(0, 100);
                 npc.adicionar_historico(&format!("cicatriz: {}", descricao));
             }
@@ -265,8 +357,11 @@ impl NemesisEngine {
 
     pub fn evoluir_reputacao(&mut self) {
         for npc in self.npcs.iter_mut() {
-            npc.revenge_score = npc.revenge_score.saturating_sub(1).clamp(0, 100);
-            npc.fear_score = npc.fear_score.saturating_sub(1).clamp(0, 100);
+            if npc.status == "morto" {
+                continue;
+            }
+            npc.revenge_score = npc.revenge_score.saturating_sub(4).clamp(0, 100);
+            npc.fear_score = npc.fear_score.saturating_sub(3).clamp(0, 100);
             if npc.revenge_score > 70 {
                 npc.status = "vingativo".to_string();
             } else if npc.fear_score > 70 {
@@ -281,17 +376,14 @@ impl NemesisEngine {
         &self.events
     }
 
-    /// Define o estado do RNG (útil para carregamento de persistência).
     pub fn set_rng_state(&mut self, state: u64) {
         self.rng.state = state;
     }
 
-    /// Retorna o estado atual do RNG (útil para persistência).
     pub fn rng_state(&self) -> u64 {
         self.rng.state
     }
 
-    /// Retorna a lista de NPCs como JSON serializável.
     pub fn npcs_json(&self) -> Vec<crate::model::NpcRival> {
         self.npcs.clone()
     }

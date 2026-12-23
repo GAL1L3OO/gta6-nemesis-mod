@@ -178,6 +178,23 @@ mod tests {
     }
 
     #[test]
+    fn test_restauracao_nao_reaplica_eventos() {
+        let mut engine = NemesisEngine::novo(77);
+        engine.adicionar_npc(NpcRival::novo(5, "Teste", "Grupo", "A"));
+        engine.push_event("rancor", 5, "primeiro");
+        engine.push_event("medo", 5, "segundo");
+        let caminho = std::env::temp_dir().join(format!("nemesis_roundtrip_{}.json", std::process::id()));
+        let caminho = caminho.to_str().unwrap();
+        storage::salvar_estado(&engine, caminho).unwrap();
+        let mut loaded = storage::carregar_estado(caminho).unwrap();
+        assert_eq!(storage::engine_para_json(&engine), storage::engine_para_json(&loaded));
+        loaded.push_event("medo", 5, "terceiro");
+        assert_eq!(loaded.eventos()[2].timestamp, 2);
+        assert_eq!(loaded.npcs()[0].historico.len(), engine.npcs()[0].historico.len() + 1);
+        std::fs::remove_file(caminho).unwrap();
+    }
+
+    #[test]
     fn test_roundtrip_com_npcs() {
         let mut engine = NemesisEngine::novo(77);
         engine.registrar_npc(
@@ -202,5 +219,56 @@ mod tests {
         assert_eq!(engine_carregado.eventos()[0].tipo, "medo");
 
         let _ = std::fs::remove_file(caminho);
+    }
+
+    #[test]
+    fn test_load_idempotente_sem_duplicar_historico_ou_scores() {
+        let mut engine = NemesisEngine::novo(1234);
+        engine.registrar_npc(10, "Salvadore", "Italian Mafia", "Tenente", Some("ativo"), Some(30), None);
+        engine.push_event("nocaute", 10, "Nocauteado em Vice Beach");
+        engine.push_event("humilhado", 10, "Poupado e humilhado na rua");
+
+        let rev_antes = engine.obter_npc(10).unwrap().revenge_score;
+        let fear_antes = engine.obter_npc(10).unwrap().fear_score;
+        let hist_antes = engine.obter_npc(10).unwrap().historico.len();
+        let tracos_antes = engine.obter_npc(10).unwrap().tracos.clone();
+
+        let caminho = "nemesis_idempotency_test.json";
+        storage::salvar_estado(&engine, caminho).unwrap();
+        let recarregado1 = storage::carregar_estado(caminho).unwrap();
+        storage::salvar_estado(&recarregado1, caminho).unwrap();
+        let recarregado2 = storage::carregar_estado(caminho).unwrap();
+
+        let npc = recarregado2.obter_npc(10).unwrap();
+        assert_eq!(npc.revenge_score, rev_antes);
+        assert_eq!(npc.fear_score, fear_antes);
+        assert_eq!(npc.historico.len(), hist_antes);
+        assert_eq!(npc.tracos, tracos_antes);
+
+        let _ = std::fs::remove_file(caminho);
+    }
+
+    #[test]
+    fn test_ffi_cpp_schema_e_dossie_npc() {
+        unsafe {
+            let ptr = ffi::nemesis_init(2026);
+            let ev_cpp = std::ffi::CString::new(
+                r#"{"npc_id":101,"kind":"nocaute","context":"Briga em Downtown","nome":"Victor Navarro","faccao":"Kingfishers","patente":"Tenente"}"#,
+            )
+            .unwrap();
+            let resp = ffi::nemesis_push_event_json(ptr, ev_cpp.as_ptr());
+            let resp_s = std::ffi::CStr::from_ptr(resp).to_string_lossy().into_owned();
+            ffi::nemesis_free_string(resp);
+            assert!(resp_s.contains("\"status\":\"ok\""));
+            assert!(resp_s.contains("anti_melee"));
+
+            let doc = ffi::nemesis_get_npc_json(ptr, 101);
+            let doc_s = std::ffi::CStr::from_ptr(doc).to_string_lossy().into_owned();
+            ffi::nemesis_free_string(doc);
+            assert!(doc_s.contains("Victor Navarro"));
+            assert!(doc_s.contains("hematomas de briga"));
+
+            ffi::nemesis_shutdown(ptr);
+        }
     }
 }
