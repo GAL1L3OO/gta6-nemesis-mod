@@ -62,7 +62,7 @@ struct CoreApi {
     FnShutdown shutdown = nullptr;
 
     bool ready() const {
-        return dll && engine && push_event_json && next_encounter_json && save && load && free_string && shutdown;
+        return dll && engine && push_event_json && next_encounter_json && save && free_string && shutdown;
     }
 };
 
@@ -1143,16 +1143,19 @@ static void loadRosterFile() {
 }
 
 static bool loadNemesisCore() {
-    // Resolve a pasta real dos mods mesmo quando o ViceHook faz shadow-copy do .asi no hot-reload (Insert)
+    // ViceHook carrega .asi a partir de copias em %TEMP%/ViceHook; ViceHook.dll fica na pasta real mods
+    HMODULE vhMod = GetModuleHandleA("ViceHook.dll");
+    std::string vhDir  = vhMod ? getModuleDir(vhMod) : std::string();
     std::string modDir = getModuleDir(g_selfModule);
     std::string exeDir = getModuleDir(nullptr);
-    std::string candidates[4] = {
+    std::string candidates[5] = {
+        vhDir,
         modDir,
         exeDir + "\\mods",
         exeDir,
         ".\\mods"
     };
-    std::string resolvedDir = modDir;
+    std::string resolvedDir = !vhDir.empty() ? vhDir : modDir;
     for (const auto& c : candidates) {
         if (c.empty()) continue;
         std::string testDll = c + "\\nemesis_core.dll";
@@ -1188,7 +1191,7 @@ static bool loadNemesisCore() {
     g_core.shutdown            = reinterpret_cast<FnShutdown>(GetProcAddress(g_core.dll, "nemesis_shutdown"));
 
     if (!g_core.init || !g_core.push_event_json || !g_core.next_encounter_json ||
-        !g_core.save || !g_core.load || !g_core.free_string || !g_core.shutdown) {
+        !g_core.save || !g_core.free_string || !g_core.shutdown) {
         logLine("[NemesisMod] ERRO: exports C-ABI ausentes em nemesis_core.dll");
         return false;
     }
@@ -1199,7 +1202,7 @@ static bool loadNemesisCore() {
         return false;
     }
 
-    if (GetFileAttributesA(g_statePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    if (g_core.load && GetFileAttributesA(g_statePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
         char* res = g_core.load(g_core.engine, g_statePath.c_str());
         if (res) {
             logLine(("[NemesisMod] load: " + std::string(res)).c_str());
