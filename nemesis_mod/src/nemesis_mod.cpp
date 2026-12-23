@@ -1143,14 +1143,39 @@ static void loadRosterFile() {
 }
 
 static bool loadNemesisCore() {
-    std::string dir = getModuleDir(g_selfModule);
-    std::string dllPath = dir + "\\nemesis_core.dll";
-    g_statePath = dir + "\\nemesis_state.json";
-    g_rosterPath = dir + "\\nemesis_roster.txt";
+    // Resolve a pasta real dos mods mesmo quando o ViceHook faz shadow-copy do .asi no hot-reload (Insert)
+    std::string modDir = getModuleDir(g_selfModule);
+    std::string exeDir = getModuleDir(nullptr);
+    std::string candidates[4] = {
+        modDir,
+        exeDir + "\\mods",
+        exeDir,
+        ".\\mods"
+    };
+    std::string resolvedDir = modDir;
+    for (const auto& c : candidates) {
+        if (c.empty()) continue;
+        std::string testDll = c + "\\nemesis_core.dll";
+        if (GetFileAttributesA(testDll.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            resolvedDir = c;
+            break;
+        }
+    }
+
+    std::string dllPath = resolvedDir + "\\nemesis_core.dll";
+    g_statePath  = resolvedDir + "\\nemesis_state.json";
+    g_rosterPath = resolvedDir + "\\nemesis_roster.txt";
+
+    // Sempre carrega o dossie/roster mesmo se a DLL falhar, para o sistema nunca ficar zerado
+    initDefaultRoster();
+    loadRosterFile();
 
     g_core.dll = LoadLibraryA(dllPath.c_str());
     if (!g_core.dll) {
-        logLine("[NemesisMod] ERRO: nao foi possivel carregar nemesis_core.dll");
+        g_core.dll = LoadLibraryA("nemesis_core.dll");
+    }
+    if (!g_core.dll) {
+        logLine(("[NemesisMod] ERRO: nao foi possivel carregar nemesis_core.dll em " + dllPath).c_str());
         return false;
     }
 
@@ -1182,9 +1207,7 @@ static bool loadNemesisCore() {
         }
     }
 
-    initDefaultRoster();
-    loadRosterFile();
-    logLine("[NemesisMod] v0.6 conectado ao nemesis_core.dll com sucesso.");
+    logLine(("[NemesisMod] v1.0 conectado ao nemesis_core.dll em " + resolvedDir).c_str());
     return true;
 }
 
@@ -1732,31 +1755,39 @@ static void spawnRivalByCategory(int wantCategory, bool isAutomatic) {
     Ped spawned{};
     bool reusedLoadedNpc = false;
 
-    // Pool Organico: procura um NPC REAL dessa faccao ja carregado pelo jogo na area
+    // Pool Organico: procura um NPC REAL ja carregado pelo jogo na area (nunca NPC de missao)
     if (nativeExists(0x8173B594DC070A03ull)) {
         struct { int count; int pad; Entity peds[24]; } nearBuf{};
         nearBuf.count = 24;
         PED::GET_PED_NEARBY_PEDS(me, reinterpret_cast<uint64_t>(&nearBuf), -1);
         int wantedNow = PLAYER::GET_PLAYER_WANTED_LEVEL(me);
         int foundN = (nearBuf.count > 0 && nearBuf.count <= 24) ? nearBuf.count : 24;
+        Ped fallbackStreet{};
         for (int i = 0; i < foundN; ++i) {
             Ped cand = nearBuf.peds[i];
-            if (!ENTITY::DOES_ENTITY_EXIST(cand) || cand == me || ENTITY::IS_ENTITY_DEAD(cand)) continue;
-            if (findAllyByPed(cand) != nullptr) continue;
+            if (!ENTITY::DOES_ENTITY_EXIST(cand) || cand == me || isPedDefeated(cand)) continue;
+            if (isMissionEntitySafe(cand) || findAllyByPed(cand) != nullptr) continue;
             uint64_t cmk = getEntityModel64(cand);
             int ccat = CAT_STREET, cterr = curTerr;
             std::string cfac;
-            classifyModel(cmk, isMissionEntitySafe(cand), wantedNow, curTerr, ccat, cterr, cfac);
+            classifyModel(cmk, false, wantedNow, curTerr, ccat, cterr, cfac);
             if (ccat == r.category || (r.category == CAT_POLICE && cmk == r.modelKey)) {
                 spawned = cand;
                 reusedLoadedNpc = true;
                 break;
             }
+            if (!ENTITY::DOES_ENTITY_EXIST(fallbackStreet) && ccat == CAT_STREET &&
+                (r.category == CAT_GANG || r.category == CAT_STREET)) {
+                fallbackStreet = cand;
+            }
+        }
+        if (!reusedLoadedNpc && isAutomatic && ENTITY::DOES_ENTITY_EXIST(fallbackStreet)) {
+            spawned = fallbackStreet;
+            reusedLoadedNpc = true;
         }
     }
 
-    // Emboscadas automaticas NUNCA criam inimigos de faccao do nada em lugares aleatorios (ex: spas/praias).
-    // Elas so ativam quando o proprio jogo ja carregou membros reais daquela faccao no local.
+    // Emboscadas automaticas NUNCA criam inimigos do nada em telhados/spas: vinculam apenas NPC real carregado.
     if (isAutomatic && !reusedLoadedNpc) {
         return;
     }
@@ -2632,16 +2663,34 @@ static void monitorWorldAndNemesis() {
                     } else {
                         adjustHonor((cat == CAT_POLICE || cat == CAT_SHOP || cat == CAT_STREET) ? -8 : -2, nullptr);
                     }
-                } else if (mk != 0) {
-                    if (!isMiss) {
-                        applyProvocationToPed(nearest, me, curTerr, wanted, 10, now);
-                    }
+                } else if (mk != 0 && !isMiss) {
+                    applyProvocationToPed(nearest, me, curTerr, wanted, 10, now);
                     adjustHonor(-2, nullptr);
                     g_watchedWorldPed = nearest;
                     g_watchedModelKey = mk;
                     g_watchedCategory = cat;
                     g_watchedTerritory = rTerr;
                     g_watchedFactionHint = facHint;
+
+                    // Se o jogador entrou em combate real fora de interior e nao ha Nemesis ativo, promove o alvo vivo
+                    if (!inInterior && g_activeRivalIdx < 0 && nativeExists(0x158C3F087DC97878ull)) {
+                        int curHp = ENTITY::GET_ENTITY_HEALTH(nearest);
+                        if (curHp > 0 && curHp <= 170) {
+                            int idx = promoteOrCaptureWorldNpc(mk, cat, rTerr, facHint, "combate_direto", false);
+                            RivalProfile& r = g_rivals[idx];
+                            g_activeMaxHp = buffRivalPed(nearest, r);
+                            if (nativeExists(0xF8453B7B0E991B7Bull)) {
+                                TASK::TASK_COMBAT_PED(nearest, me, 0, 0, 16, 0);
+                            }
+                            g_activeMarker = mapMarkerAddForEntity(nearest, VH_MARKER_OBJECTIVE);
+                            g_activePed = nearest;
+                            g_activeRivalIdx = idx;
+                            g_activeFleeing = false;
+                            g_activeFarSinceMs = 0;
+                            pushNativePopup("NEMESIS ATIVO", r.name + " - " + dynamicTitleForRival(r),
+                                            r.faction + " | Marcado no mapa", categoryAccentColor(r.category), 3600, true);
+                        }
+                    }
                 }
             }
         }
@@ -2713,12 +2762,14 @@ static void drawNameCardOnTarget(Ped me, int curTerr) {
     }
     if (!hasTarget || !ENTITY::DOES_ENTITY_EXIST(aimed) || aimed == me) return;
     if (nativeExists(0xD225B15A307E896Eull) && !ENTITY::IS_ENTITY_A_PED(aimed)) return;
-    if (ENTITY::IS_ENTITY_DEAD(aimed)) return;
+    if (isPedDefeated(aimed)) return;
+    // Nunca desenha Name Card nem inventa nome em personagens de missao/historia (ex: Dook, Marv, etc.)
+    if (isMissionEntitySafe(aimed)) return;
 
     int hp = nativeExists(0x158C3F087DC97878ull) ? ENTITY::GET_ENTITY_HEALTH(aimed) : 100;
     uint64_t mk = getEntityModel64(aimed);
 
-    // Checa se e o rival ativo ou um rival conhecido
+    // Checa se e o rival ativo ou um Nemesis conhecido do dossie
     const RivalProfile* known = nullptr;
     if (g_activeRivalIdx >= 0 && aimed == g_activePed) {
         known = &g_rivals[g_activeRivalIdx];
@@ -2728,13 +2779,16 @@ static void drawNameCardOnTarget(Ped me, int curTerr) {
         }
     }
 
+    const ProvokedNpcState* prov = findProvokedState(aimed);
+    // Nao inventa nomes aleatorios em civis comuns: so mostra cartao para Nemesis reais ou NPCs com tensao ativa
+    if (!known && (!prov || (prov->anger <= 0 && !prov->calmed))) return;
+
     int cat = CAT_STREET;
     int rTerr = curTerr;
     std::string facName;
     std::string displayName;
     std::string subInfo;
 
-    const ProvokedNpcState* prov = findProvokedState(aimed);
     char angerBuf[56] = {};
     if (prov && prov->anger > 0 && !prov->turnedHostile) {
         std::snprintf(angerBuf, sizeof(angerBuf), " | %s %d%%", angerStageLabel(prov->anger, prov->calmed), prov->anger);
@@ -2754,38 +2808,24 @@ static void drawNameCardOnTarget(Ped me, int curTerr) {
         subInfo = buf;
     } else {
         int wanted = PLAYER::GET_PLAYER_WANTED_LEVEL(me);
-        bool isMiss = isMissionEntitySafe(aimed);
-        classifyModel(mk, isMiss, wanted, curTerr, cat, rTerr, facName);
-        uint64_t seed = aimed.a ^ aimed.b ^ mk;
-        const char* baseName =
-            (cat == CAT_POLICE)     ? kCopNames[seed % 6]
-          : (cat == CAT_SHOP)       ? kShopNames[seed % 6]
-          : (cat == CAT_ILLEGAL_OP) ? kIllegalOpNames[seed % 6]
-          : (cat == CAT_MISSION)    ? kMissionNames[seed % 6]
-          : (cat == CAT_GANG)       ? kGangNames[seed % 6]
-                                    : kStreetNames[seed % 6];
-        int temp = static_cast<int>(seed % 4);
-        displayName = std::string(baseName) + " [" + categoryLabel(cat) + "]";
+        classifyModel(mk, false, wanted, curTerr, cat, rTerr, facName);
+        displayName = facName + " [" + categoryLabel(cat) + "]";
         char buf[192];
-        if (angerBuf[0] != '\0') {
-            std::snprintf(buf, sizeof(buf), "%s | %s | HP:%d%s",
-                          facName.c_str(), temperamentLabel(temp), hp, angerBuf);
-        } else {
-            std::snprintf(buf, sizeof(buf), "%s | %s | HP:%d | %s",
-                          facName.c_str(), temperamentLabel(temp), hp,
-                          tr("T/LT+X:Prov Y/LT+A:Calm", "T/LT+X:Prov Y/LT+A:Calm", "T/LT+X:Prov Y/LT+A:Calm", "T/LT+X:Prov Y/LT+A:Apai", "T/LT+X:Prov Y/LT+A:Ruhig"));
-        }
+        std::snprintf(buf, sizeof(buf), "HP:%d%s | %s",
+                      hp, angerBuf,
+                      tr("Y / LT+A: Acalmar", "Y / LT+A: Defuse", "Y / LT+A: Calmar", "Y / LT+A: Apaiser", "Y / LT+A: Beruhigen"));
         subInfo = buf;
     }
 
-    const float cx = 0.62f;
-    const float cy = 0.78f;
-    const float cw = 0.35f;
-    const float ch = 0.068f;
+    // Posicionado no topo central para NUNCA tampar o HUD de dialogo do GTA VI (canto inferior direito)
+    const float cx = 0.35f;
+    const float cy = 0.025f;
+    const float cw = 0.30f;
+    const float ch = 0.062f;
     drawRect(cx, cy, cw, ch, 0x0E131CE2);
-    drawRect(cx, cy, 0.005f, ch, categoryAccentColor(cat));
-    drawText(displayName.c_str(), cx + 0.012f, cy + 0.007f, 0.018f, categoryTitleColor(cat), 0);
-    drawText(subInfo.c_str(), cx + 0.012f, cy + 0.036f, 0.015f, 0xE5E7EBFF, 0);
+    drawRect(cx, cy, 0.0045f, ch, categoryAccentColor(cat));
+    drawText(displayName.c_str(), cx + 0.011f, cy + 0.007f, 0.017f, categoryTitleColor(cat), 0);
+    drawText(subInfo.c_str(), cx + 0.011f, cy + 0.034f, 0.014f, 0xE5E7EBFF, 0);
 }
 
 static void drawHudAndMenu() {
