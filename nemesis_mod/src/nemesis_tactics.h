@@ -33,21 +33,32 @@ inline Vehicle getPedVehicleSafe(Ped p) {
 inline bool isPedKnockedOut(Ped p) {
     if (!p.valid() || !ENTITY::DOES_ENTITY_EXIST(p)) return false;
     if (ENTITY::IS_ENTITY_DEAD(p) != FALSE) return false;
-    if (nativeExists(0x7736AFC7CCE82124ull) && PED::IS_PED_DEAD_OR_DYING(p, TRUE) != FALSE) return true;
+    if (nativeExists(0x7736AFC7CCE82124ull) &&
+        (PED::IS_PED_DEAD_OR_DYING(p, TRUE) != FALSE || PED::IS_PED_DEAD_OR_DYING(p, FALSE) != FALSE)) return true;
     if (nativeExists(0xA912A57F27C6BAF8ull) && PED::IS_PED_FATALLY_INJURED(p) != FALSE) return true;
     if (nativeExists(0x4BEC7117B045331Cull) && PED::IS_PED_BEING_STUNNED(p, 0) != FALSE) return true;
-    if (nativeExists(0xA7E3A4AAB81B1688ull) && nativeExists(0x158C3F087DC97878ull)) {
-        if (PED::IS_PED_RAGDOLL(p) != FALSE) {
-            int hp = ENTITY::GET_ENTITY_HEALTH(p);
-            if (hp > 0 && hp <= 118) return true;
-        }
+    int hp = nativeExists(0x158C3F087DC97878ull) ? ENTITY::GET_ENTITY_HEALTH(p) : 200;
+    if (hp <= 100) return true;
+    if (nativeExists(0xA7E3A4AAB81B1688ull) && PED::IS_PED_RAGDOLL(p) != FALSE) {
+        if (hp <= 155) return true;
     }
     return false;
 }
 
 inline bool isPedDefeated(Ped p) {
     if (!p.valid() || !ENTITY::DOES_ENTITY_EXIST(p)) return false;
-    return (ENTITY::IS_ENTITY_DEAD(p) != FALSE) || isPedKnockedOut(p);
+    if (ENTITY::IS_ENTITY_DEAD(p) != FALSE) return true;
+    return isPedKnockedOut(p);
+}
+
+// Verifica se o ped esta DE PE, consciente e apto a ser promovido como Chefe/Rival vivo (nunca escolhe desmaiados no chao!)
+inline bool isPedAliveAndFightReady(Ped p) {
+    if (!p.valid() || !ENTITY::DOES_ENTITY_EXIST(p)) return false;
+    if (isPedDefeated(p)) return false;
+    if (nativeExists(0xA7E3A4AAB81B1688ull) && PED::IS_PED_RAGDOLL(p) != FALSE) return false;
+    if (nativeExists(0x79213F09C1A6D2FBull) && PED::IS_PED_FALLING_OVER(p) != FALSE) return false;
+    if (nativeExists(0x158C3F087DC97878ull) && ENTITY::GET_ENTITY_HEALTH(p) <= 115) return false;
+    return true;
 }
 
 // Classifica COMO o jogador derrotou o rival para gerar memoria, cicatriz e contra-tatica

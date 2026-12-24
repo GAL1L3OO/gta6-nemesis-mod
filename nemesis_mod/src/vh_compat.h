@@ -81,4 +81,23 @@ inline BOOL vhGiveWeapon(Ped ped, uint32_t weaponKey) {
     return fn ? fn(ped, weaponKey) : FALSE;
 }
 
+// ViceHook 0.12+/0.29+: worldGetAll(kind, out, cap) where kind 0 = Peds, 1 = Vehicles, 2 = Objects, 3 = Pickups.
+// Writes 16-byte Entity handles into `out`. Returns count written (0 if unavailable on older ViceHook).
+inline int vhWorldGetAllPeds(Entity* out, int cap) {
+    if (!out || cap <= 0) return 0;
+    using Fn = int (*)(int, Entity*, int);
+    static Fn fn = nullptr;
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        if (HMODULE vh = getViceHookModule()) {
+            fn = reinterpret_cast<Fn>(GetProcAddress(vh, "worldGetAll"));
+        }
+    }
+    if (!fn) return 0;
+    int n = fn(0, out, cap);
+    if (n <= 0) return 0;
+    return (n > cap) ? cap : n;
+}
+
 } // namespace nemesis

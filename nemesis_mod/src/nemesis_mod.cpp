@@ -648,23 +648,73 @@ static bool isPedArmedOrHostileToPlayer(Ped cand, Ped me) {
     return false;
 }
 
+static std::vector<Ped> g_defeatedPeds;
+
+static bool isAlreadyDefeatedPed(Ped p) {
+    for (const Ped& d : g_defeatedPeds) if (d == p) return true;
+    return false;
+}
+
+static void markPedDefeatedOnce(Ped p) {
+    if (!p.valid() || isAlreadyDefeatedPed(p)) return;
+    if (g_defeatedPeds.size() >= 64) g_defeatedPeds.erase(g_defeatedPeds.begin());
+    g_defeatedPeds.push_back(p);
+}
+
+// Coleta NPCs reais ao redor via ViceHook worldGetAll(0=Peds) (leitura direta do ped_pool do GTA VI),
+// com fallback automatico para GET_PED_NEARBY_PEDS em versoes antigas do ViceHook.
+static int collectWorldPedsNearby(const Vector3& center, float maxRadius, Ped me, bool skipDefeated, std::vector<Ped>& out) {
+    out.clear();
+    const float maxDistSq = maxRadius * maxRadius;
+    Entity poolBuf[128]{};
+    int total = vhWorldGetAllPeds(poolBuf, 128);
+    if (total > 0) {
+        for (int i = 0; i < total; ++i) {
+            Ped c = poolBuf[i];
+            if (!c.valid() || c == me || !ENTITY::DOES_ENTITY_EXIST(c)) continue;
+            if (skipDefeated && (!isPedAliveAndFightReady(c) || isAlreadyDefeatedPed(c))) continue;
+            Vector3 cp = ENTITY::GET_ENTITY_COORDS(c, TRUE);
+            float dx = cp.x - center.x, dy = cp.y - center.y, dz = cp.z - center.z;
+            if (dx * dx + dy * dy + dz * dz <= maxDistSq) {
+                out.push_back(c);
+            }
+        }
+        return static_cast<int>(out.size());
+    }
+    if (nativeExists(0x8173B594DC070A03ull)) {
+        struct { int count; int pad; Entity peds[24]; } nb{};
+        nb.count = 24;
+        PED::GET_PED_NEARBY_PEDS(me, reinterpret_cast<uint64_t>(&nb), -1);
+        int n = (nb.count > 0 && nb.count <= 24) ? nb.count : 24;
+        for (int i = 0; i < n; ++i) {
+            Ped c = nb.peds[i];
+            if (!c.valid() || c == me || !ENTITY::DOES_ENTITY_EXIST(c)) continue;
+            if (skipDefeated && (!isPedAliveAndFightReady(c) || isAlreadyDefeatedPed(c))) continue;
+            out.push_back(c);
+        }
+    }
+    return static_cast<int>(out.size());
+}
+
 static bool findClosestPedAny(const Vector3& pos, float radius, Ped me, Ped& outPed) {
     outPed = Ped{};
+    std::vector<Ped> peds;
+    if (collectWorldPedsNearby(pos, radius, me, true, peds) > 0) {
+        float bestD2 = radius * radius;
+        for (Ped c : peds) {
+            Vector3 cp = ENTITY::GET_ENTITY_COORDS(c, TRUE);
+            float dx = cp.x - pos.x, dy = cp.y - pos.y, dz = cp.z - pos.z;
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 <= bestD2) {
+                bestD2 = d2;
+                outPed = c;
+            }
+        }
+        if (outPed.valid()) return true;
+    }
     if (!nativeExists(0x58807E9B3CC54789ull)) return false;
     Ped cand{};
     if (PED::GET_CLOSEST_PED(pos, radius, TRUE, TRUE, reinterpret_cast<uint64_t>(&cand), FALSE, FALSE, FALSE, FALSE) &&
-        cand.valid() && ENTITY::DOES_ENTITY_EXIST(cand) && cand != me && !isPedDefeated(cand)) {
-        outPed = cand;
-        return true;
-    }
-    cand = Ped{};
-    if (PED::GET_CLOSEST_PED(pos, radius, FALSE, TRUE, reinterpret_cast<uint64_t>(&cand), FALSE, FALSE, FALSE, FALSE) &&
-        cand.valid() && ENTITY::DOES_ENTITY_EXIST(cand) && cand != me && !isPedDefeated(cand)) {
-        outPed = cand;
-        return true;
-    }
-    cand = Ped{};
-    if (PED::GET_CLOSEST_PED(pos, radius, TRUE, TRUE, reinterpret_cast<uint64_t>(&cand), FALSE, TRUE, -1, 0) &&
         cand.valid() && ENTITY::DOES_ENTITY_EXIST(cand) && cand != me && !isPedDefeated(cand)) {
         outPed = cand;
         return true;
@@ -1154,15 +1204,11 @@ static void spawnRivalByCategory(int wantCategory, bool isAutomatic, int forcedR
     bool reusedLoadedNpc = false;
 
     // Pool 100% Organico: vincula apenas NPC REAL da mesma categoria/faccao ja carregado na area
-    if (nativeExists(0x8173B594DC070A03ull)) {
-        struct { int count; int pad; Entity peds[24]; } nearBuf{};
-        nearBuf.count = 24;
-        PED::GET_PED_NEARBY_PEDS(me, reinterpret_cast<uint64_t>(&nearBuf), -1);
+    {
+        std::vector<Ped> nearPeds;
+        collectWorldPedsNearby(myPos, 75.0f, me, true, nearPeds);
         int wantedNow = PLAYER::GET_PLAYER_WANTED_LEVEL(me);
-        int foundN = (nearBuf.count > 0 && nearBuf.count <= 24) ? nearBuf.count : 24;
-        for (int i = 0; i < foundN; ++i) {
-            Ped cand = nearBuf.peds[i];
-            if (!cand.valid() || !ENTITY::DOES_ENTITY_EXIST(cand) || cand == me || isPedDefeated(cand)) continue;
+        for (Ped cand : nearPeds) {
             if (isProtectedStoryPed(cand, curTerr, wantedNow) || findAllyByPed(cand) != nullptr) continue;
             uint64_t cmk = getEntityModel64(cand);
             int ccat = CAT_STREET, cterr = curTerr;
@@ -1222,32 +1268,25 @@ static bool promoteNearestLoadedNpcManual() {
     int wanted = PLAYER::GET_PLAYER_WANTED_LEVEL(me);
 
     Ped target{};
-    int nearbyValid = 0;
-    if (nativeExists(0x8173B594DC070A03ull)) {
-        struct { int count; int pad; Entity peds[24]; } nb{};
-        nb.count = 24;
-        PED::GET_PED_NEARBY_PEDS(me, reinterpret_cast<uint64_t>(&nb), -1);
-        float bestD2 = 45.0f * 45.0f;
-        for (int i = 0; i < 24; ++i) {
-            Ped c = nb.peds[i];
-            if (!c.valid() || !ENTITY::DOES_ENTITY_EXIST(c) || c == me || isPedDefeated(c)) continue;
-            ++nearbyValid;
-            if (isProtectedStoryPed(c, terr, wanted)) continue;
-            Vector3 cp = ENTITY::GET_ENTITY_COORDS(c, TRUE);
-            float dx = cp.x - pos.x, dy = cp.y - pos.y, d2 = dx * dx + dy * dy;
-            if (d2 < bestD2) { bestD2 = d2; target = c; }
-        }
+    std::vector<Ped> nearPeds;
+    int nearbyValid = collectWorldPedsNearby(pos, 55.0f, me, true, nearPeds);
+    float bestD2 = 55.0f * 55.0f;
+    for (Ped c : nearPeds) {
+        if (isProtectedStoryPed(c, terr, wanted)) continue;
+        Vector3 cp = ENTITY::GET_ENTITY_COORDS(c, TRUE);
+        float dx = cp.x - pos.x, dy = cp.y - pos.y, d2 = dx * dx + dy * dy;
+        if (d2 < bestD2) { bestD2 = d2; target = c; }
     }
     bool closestOk = false;
     if (!target.valid()) {
         Ped c{};
-        closestOk = findClosestPedAny(pos, 45.0f, me, c);
+        closestOk = findClosestPedAny(pos, 55.0f, me, c);
         if (closestOk && !isProtectedStoryPed(c, terr, wanted)) target = c;
     }
 
     if (!target.valid()) {
         char diag[120];
-        std::snprintf(diag, sizeof(diag), "Sem alvo (nearby=%d closest=%d flow=%d)",
+        std::snprintf(diag, sizeof(diag), "Sem alvo (pool=%d closest=%d flow=%d)",
                       nearbyValid, closestOk ? 1 : 0, leonida::isStoryMissionActive() ? 1 : 0);
         logLine(diag);
         pushToast("CONFIG",
@@ -1676,12 +1715,9 @@ static Entity getPlayerAimedPed(Ped me) {
 
 static Ped resolveInteractionTarget(Ped me, const Vector3& myPos, Entity aimed) {
     if (aimed.valid() && ENTITY::DOES_ENTITY_EXIST(aimed)) return aimed;
-    if (nativeExists(0x58807E9B3CC54789ull)) {
-        Ped nearest{};
-        BOOL found = PED::GET_CLOSEST_PED(myPos, 11.0f, TRUE, TRUE, reinterpret_cast<uint64_t>(&nearest), FALSE, TRUE, -1, 0);
-        if (found && nearest.valid() && ENTITY::DOES_ENTITY_EXIST(nearest) && nearest != me && !ENTITY::IS_ENTITY_DEAD(nearest)) {
-            return nearest;
-        }
+    Ped nearest{};
+    if (findClosestPedAny(myPos, 11.0f, me, nearest)) {
+        return nearest;
     }
     return Ped{};
 }
@@ -1854,10 +1890,9 @@ static void monitorWorldAndNemesis() {
     }
 
     // 0c. Lojista banido proximo (<= 4.5m) recusa atendimento
-    if (!playerDead && !g_bannedShopModels.empty() && nativeExists(0x58807E9B3CC54789ull)) {
+    if (!playerDead && !g_bannedShopModels.empty()) {
         Ped nearShop{};
-        if (PED::GET_CLOSEST_PED(myPos, 4.5f, TRUE, TRUE, reinterpret_cast<uint64_t>(&nearShop), FALSE, TRUE, -1, 0) &&
-            nearShop.valid() && ENTITY::DOES_ENTITY_EXIST(nearShop) && !ENTITY::IS_ENTITY_DEAD(nearShop)) {
+        if (findClosestPedAny(myPos, 4.5f, me, nearShop)) {
             if (isShopBannedModel(getEntityModel64(nearShop))) {
                 vhBlockGameKey(0x45); // E
                 vhBlockGameKey(0x46); // F
@@ -1892,16 +1927,12 @@ static void monitorWorldAndNemesis() {
 
     // 0d. Defesa automatica de Aliados + Escala Policial em perseguicao
     if (!playerDead) {
-        if (!g_allies.empty() && (now - g_lastAllyAssistScanMs >= 1200) && nativeExists(0x8173B594DC070A03ull)) {
+        if (!g_allies.empty() && (now - g_lastAllyAssistScanMs >= 1200)) {
             g_lastAllyAssistScanMs = now;
-            struct { int count; int pad; Entity peds[24]; } nb{};
-            nb.count = 24;
-            PED::GET_PED_NEARBY_PEDS(me, reinterpret_cast<uint64_t>(&nb), -1);
-            int n = (nb.count > 0 && nb.count <= 24) ? nb.count : 24;
+            std::vector<Ped> nearPeds;
+            collectWorldPedsNearby(myPos, 50.0f, me, true, nearPeds);
             Ped aggressor{};
-            for (int i = 0; i < n; ++i) {
-                Ped p = nb.peds[i];
-                if (!p.valid() || !ENTITY::DOES_ENTITY_EXIST(p) || p == me || ENTITY::IS_ENTITY_DEAD(p)) continue;
+            for (Ped p : nearPeds) {
                 if (findAllyByPed(p) != nullptr) continue;
                 if (nativeExists(0x9959D871B7A60E03ull) && PED::IS_PED_IN_COMBAT(p, me)) {
                     aggressor = p;
@@ -1946,14 +1977,11 @@ static void monitorWorldAndNemesis() {
                 }
                 ++i;
             }
-            if (static_cast<int>(g_linkedChaseCops.size()) < maxLinked && nativeExists(0x8173B594DC070A03ull)) {
-                struct { int count; int pad; Entity peds[24]; } nb{};
-                nb.count = 24;
-                PED::GET_PED_NEARBY_PEDS(me, reinterpret_cast<uint64_t>(&nb), -1);
-                int n = (nb.count > 0 && nb.count <= 24) ? nb.count : 24;
-                for (int i = 0; i < n && static_cast<int>(g_linkedChaseCops.size()) < maxLinked; ++i) {
-                    Ped p = nb.peds[i];
-                    if (!p.valid() || !ENTITY::DOES_ENTITY_EXIST(p) || p == me || ENTITY::IS_ENTITY_DEAD(p)) continue;
+            if (static_cast<int>(g_linkedChaseCops.size()) < maxLinked) {
+                std::vector<Ped> nearPeds;
+                collectWorldPedsNearby(myPos, 65.0f, me, true, nearPeds);
+                for (Ped p : nearPeds) {
+                    if (static_cast<int>(g_linkedChaseCops.size()) >= maxLinked) break;
                     bool already = false;
                     for (Ped ex : g_linkedChaseCops) if (ex == p) { already = true; break; }
                     if (already || findAllyByPed(p) != nullptr) continue;
@@ -2033,6 +2061,7 @@ static void monitorWorldAndNemesis() {
         }
 
         if (isPedDefeated(g_activePed)) {
+            markPedDefeatedOnce(g_activePed);
             bool knockedOut = isPedKnockedOut(g_activePed) && (ENTITY::IS_ENTITY_DEAD(g_activePed) == FALSE);
             if (knockedOut) {
                 // Abre a Janela de Escolha Moral de 6.5s (Poupar Y / Humilhar T / Executar)
@@ -2140,21 +2169,7 @@ static void monitorWorldAndNemesis() {
         }
         if (!onSameOpCooldown) {
             std::vector<Ped> opCandidates;
-            if (nativeExists(0x8173B594DC070A03ull)) {
-                struct { int count; int pad; Entity peds[24]; } opBuf{};
-                opBuf.count = 24;
-                PED::GET_PED_NEARBY_PEDS(me, reinterpret_cast<uint64_t>(&opBuf), -1);
-                int foundN = (opBuf.count > 0 && opBuf.count <= 24) ? opBuf.count : 24;
-                for (int i = 0; i < foundN; ++i) {
-                    if (opBuf.peds[i].valid()) opCandidates.push_back(opBuf.peds[i]);
-                }
-            }
-            {
-                Ped closest{};
-                if (findClosestPedAny(myPos, 65.0f, me, closest)) {
-                    opCandidates.push_back(closest);
-                }
-            }
+            collectWorldPedsNearby(myPos, 75.0f, me, true, opCandidates);
             Entity aimedOp = getPlayerAimedPed(me);
             if (aimedOp.valid()) opCandidates.push_back(aimedOp);
 
@@ -2166,7 +2181,8 @@ static void monitorWorldAndNemesis() {
             float bestDistSq = 75.0f * 75.0f;
 
             for (Ped cand : opCandidates) {
-                if (!cand.valid() || !ENTITY::DOES_ENTITY_EXIST(cand) || cand == me || isPedDefeated(cand)) continue;
+                if (!cand.valid() || !ENTITY::DOES_ENTITY_EXIST(cand) || cand == me) continue;
+                if (!isPedAliveAndFightReady(cand) || isAlreadyDefeatedPed(cand)) continue;
                 if (findAllyByPed(cand) != nullptr) continue;
                 uint64_t cmk = getEntityModel64(cand);
                 if (cmk == 0) continue;
@@ -2182,7 +2198,10 @@ static void monitorWorldAndNemesis() {
                 if (d2 > 75.0f * 75.0f) continue;
 
                 int score = isIllegalOpLeaderModel(cmk) ? 3 : (knownOpModel ? 2 : 1);
-                if (findRivalByBoundPed(cand) >= 0) score = 4;
+                if (findRivalByBoundPed(cand) >= 0) score += 4;
+                bool activelyFighting = (nativeExists(0x32F80E5ECB9E97D7ull) && PED::IS_PED_SHOOTING(cand) != FALSE) ||
+                                        (nativeExists(0x9959D871B7A60E03ull) && PED::IS_PED_IN_COMBAT(cand, me) != FALSE);
+                if (activelyFighting) score += 10;
                 if (score > bestScore || (score == bestScore && d2 < bestDistSq)) {
                     bestScore = score;
                     bestDistSq = d2;
@@ -2275,21 +2294,10 @@ static void monitorWorldAndNemesis() {
             ++i;
         }
 
-        // 3b. Escaneia ate 24 NPCs proximos procurando quem sofreu dano do jogador
+        // 3b. Escaneia NPCs proximos via worldGetAll(Peds) procurando quem sofreu dano do jogador
         if (nativeExists(0xEEBC537984918413ull)) {
             std::vector<Ped> candidates;
-            if (nativeExists(0x8173B594DC070A03ull)) {
-                struct { int count; int pad; Entity peds[24]; } nb{};
-                nb.count = 24;
-                PED::GET_PED_NEARBY_PEDS(me, reinterpret_cast<uint64_t>(&nb), -1);
-                int n = (nb.count > 0 && nb.count <= 24) ? nb.count : 24;
-                for (int i = 0; i < n; ++i) if (nb.peds[i].valid()) candidates.push_back(nb.peds[i]);
-            } else if (nativeExists(0x58807E9B3CC54789ull)) {
-                Ped nearest{};
-                if (PED::GET_CLOSEST_PED(myPos, 30.0f, TRUE, TRUE, reinterpret_cast<uint64_t>(&nearest), FALSE, TRUE, -1, 0)) {
-                    candidates.push_back(nearest);
-                }
-            }
+            collectWorldPedsNearby(myPos, 55.0f, me, false, candidates);
 
             for (Ped cand : candidates) {
                 if (!cand.valid() || !ENTITY::DOES_ENTITY_EXIST(cand) || cand == me) continue;
