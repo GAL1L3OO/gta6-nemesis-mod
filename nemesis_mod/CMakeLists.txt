@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
+if (POLICY CMP0091)
+    cmake_policy(SET CMP0091 NEW)
+endif()
 project(leonida_nemesis LANGUAGES CXX RC)
 
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 

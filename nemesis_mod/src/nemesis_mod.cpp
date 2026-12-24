@@ -3,6 +3,7 @@
 // Copyright (C) 2026 LucVoid. All Rights Reserved.
 
 #include "natives.h"
+#include "vh_compat.h"
 #include "nemesis_api.h"
 #include "leonida_ui.h"
 #include "nemesis_models.h"
@@ -629,17 +630,86 @@ static bool isIllegalOpLeaderModel(uint64_t mk) {
            mk == kModelPolillaL || mk == kModelCartel || mk == kModelCashCity;
 }
 
-// Protege NPCs de missoes da historia, mas libera guardas/chefes de Operacoes Ilegais em freeroam
+static bool isStoryCutsceneModel(uint64_t mk) {
+    return mk == kModelCsDirtyCop1 || mk == kModelCsDirtyCop2 ||
+           mk == kModelCsRacer1    || mk == kModelCsRacer2    ||
+           mk == kModelCsS4sArt1   || mk == kModelCsTomasC0   ||
+           mk == kModelMissionAble;
+}
+
+static bool isPedArmedOrHostileToPlayer(Ped cand, Ped me) {
+    if (nativeExists(0xF5C1568E3496F097ull) && WEAPON::IS_PED_ARMED(cand, 7) != FALSE) return true;
+    if (nativeExists(0x32F80E5ECB9E97D7ull) && PED::IS_PED_SHOOTING(cand) != FALSE) return true;
+    if (nativeExists(0x9959D871B7A60E03ull) && (PED::IS_PED_IN_COMBAT(cand, me) != FALSE || PED::IS_PED_IN_COMBAT(cand, Ped{}) != FALSE)) return true;
+    if (nativeExists(0xF1508EDE145A52C5ull)) {
+        Hash rel = PED::GET_RELATIONSHIP_BETWEEN_PEDS(cand, me);
+        if (rel >= 4u && rel <= 5u) return true;
+    }
+    return false;
+}
+
+static bool findClosestPedAny(const Vector3& pos, float radius, Ped me, Ped& outPed) {
+    outPed = Ped{};
+    if (!nativeExists(0x58807E9B3CC54789ull)) return false;
+    Ped cand{};
+    if (PED::GET_CLOSEST_PED(pos, radius, TRUE, TRUE, reinterpret_cast<uint64_t>(&cand), FALSE, FALSE, FALSE, FALSE) &&
+        cand.valid() && ENTITY::DOES_ENTITY_EXIST(cand) && cand != me && !isPedDefeated(cand)) {
+        outPed = cand;
+        return true;
+    }
+    cand = Ped{};
+    if (PED::GET_CLOSEST_PED(pos, radius, FALSE, TRUE, reinterpret_cast<uint64_t>(&cand), FALSE, FALSE, FALSE, FALSE) &&
+        cand.valid() && ENTITY::DOES_ENTITY_EXIST(cand) && cand != me && !isPedDefeated(cand)) {
+        outPed = cand;
+        return true;
+    }
+    cand = Ped{};
+    if (PED::GET_CLOSEST_PED(pos, radius, TRUE, TRUE, reinterpret_cast<uint64_t>(&cand), FALSE, TRUE, -1, 0) &&
+        cand.valid() && ENTITY::DOES_ENTITY_EXIST(cand) && cand != me && !isPedDefeated(cand)) {
+        outPed = cand;
+        return true;
+    }
+    return false;
+}
+
+// Reconhece guardas de Operacoes Ilegais por modelo conhecido OU por estar armado/hostil/em combate (independente da flag mission_entity)
+static bool isIllegalOpCandidate(Ped cand, Ped me, uint64_t mk, int curTerr, int wanted,
+                                 int& outTerr, std::string& outFac, bool& outIsKnownOpModel) {
+    outIsKnownOpModel = false;
+    if (mk == 0 || isStoryCutsceneModel(mk)) return false;
+    bool isMissionEnt = isMissionEntitySafe(cand);
+    int cat = CAT_STREET;
+    classifyModel(mk, isMissionEnt, wanted, curTerr, cat, outTerr, outFac);
+    if (cat == CAT_ILLEGAL_OP) {
+        outIsKnownOpModel = true;
+        return true;
+    }
+    if (cat == CAT_POLICE || cat == CAT_SHOP) return false;
+    if (isPedArmedOrHostileToPlayer(cand, me)) {
+        if (cat != CAT_GANG) {
+            outTerr = curTerr;
+            outFac = std::string("Operacao Ilegal (") + territoryName(curTerr) + ")";
+        }
+        return true;
+    }
+    return false;
+}
+
+// Protege NPCs desarmados/cutscene da historia, mas libera qualquer guarda armado ou inimigo hostil de Operacao Ilegal
 static bool isProtectedStoryPed(Entity e, int curTerr, int wanted) {
-    if (g_cfg.missionProtection && leonida::isStoryMissionActive()) return true;
-    if (!isMissionEntitySafe(e)) return false;
-    if (!g_cfg.opsAndMissions) return true;
     uint64_t mk = getEntityModel64(e);
-    if (mk == 0) return true;
-    int cat = CAT_STREET, terr = curTerr;
-    std::string fac;
-    classifyModel(mk, true, wanted, curTerr, cat, terr, fac);
-    return cat != CAT_ILLEGAL_OP;
+    if (mk != 0 && isStoryCutsceneModel(mk)) return true;
+    if (g_cfg.opsAndMissions && mk != 0) {
+        int terr = curTerr;
+        std::string fac;
+        bool knownOp = false;
+        if (isIllegalOpCandidate(e, PLAYER::PLAYER_PED_ID(), mk, curTerr, wanted, terr, fac, knownOp)) {
+            return false;
+        }
+    }
+    bool storyActive = g_cfg.missionProtection && leonida::isStoryMissionActive();
+    if (!isMissionEntitySafe(e)) return storyActive;
+    return true;
 }
 
 // ---- Honra, Lojas & Aliados ------------------------------------------------
@@ -687,7 +757,7 @@ static AllyNpc* findAllyByPed(Ped p) {
 
 static void clearAllAllies() {
     for (auto& a : g_allies) {
-        if (a.markerId >= 0) mapMarkerRemove(a.markerId);
+        if (a.markerId >= 0) vhMapMarkerRemove(a.markerId);
     }
     g_allies.clear();
 }
@@ -704,7 +774,7 @@ static void releaseNpcClean(Ped p) {
 
 static void clearActiveRival(bool notifyUser) {
     if (g_activeMarker >= 0) {
-        mapMarkerRemove(g_activeMarker);
+        vhMapMarkerRemove(g_activeMarker);
         g_activeMarker = -1;
     }
     releaseNpcClean(g_activePed);
@@ -1032,7 +1102,7 @@ static void engageActiveNemesisEncounter(int rivalIdx, Ped targetPed, Ped me, bo
     if (r.status == STATUS_HUNTED) r.status = STATUS_ACTIVE;
 
     g_activeMaxHp     = applyRivalTacticsAndBuffs(targetPed, me, r, startCombatNow);
-    g_activeMarker    = mapMarkerAddForEntity(targetPed, VH_MARKER_OBJECTIVE);
+    g_activeMarker    = vhMapMarkerAddForEntity(targetPed, VH_MARKER_OBJECTIVE);
     g_activePed       = targetPed;
     g_activeRivalIdx  = rivalIdx;
     g_activeFleeing   = false;
@@ -1147,18 +1217,42 @@ static void spawnRivalByCategory(int wantCategory, bool isAutomatic, int forcedR
 
 static bool promoteNearestLoadedNpcManual() {
     Ped me = PLAYER::PLAYER_PED_ID();
-    if (!nativeExists(0x58807E9B3CC54789ull)) return false;
     Vector3 pos = ENTITY::GET_ENTITY_COORDS(me, TRUE);
     int terr = detectTerritoryFromCoords(pos);
     int wanted = PLAYER::GET_PLAYER_WANTED_LEVEL(me);
 
     Ped target{};
-    BOOL found = PED::GET_CLOSEST_PED(pos, 35.0f, TRUE, TRUE, reinterpret_cast<uint64_t>(&target), FALSE, TRUE, -1, 0);
-    if (!found || !ENTITY::DOES_ENTITY_EXIST(target) || target == me || isPedDefeated(target) || isProtectedStoryPed(target, terr, wanted)) {
+    int nearbyValid = 0;
+    if (nativeExists(0x8173B594DC070A03ull)) {
+        struct { int count; int pad; Entity peds[24]; } nb{};
+        nb.count = 24;
+        PED::GET_PED_NEARBY_PEDS(me, reinterpret_cast<uint64_t>(&nb), -1);
+        float bestD2 = 45.0f * 45.0f;
+        for (int i = 0; i < 24; ++i) {
+            Ped c = nb.peds[i];
+            if (!c.valid() || !ENTITY::DOES_ENTITY_EXIST(c) || c == me || isPedDefeated(c)) continue;
+            ++nearbyValid;
+            if (isProtectedStoryPed(c, terr, wanted)) continue;
+            Vector3 cp = ENTITY::GET_ENTITY_COORDS(c, TRUE);
+            float dx = cp.x - pos.x, dy = cp.y - pos.y, d2 = dx * dx + dy * dy;
+            if (d2 < bestD2) { bestD2 = d2; target = c; }
+        }
+    }
+    bool closestOk = false;
+    if (!target.valid()) {
+        Ped c{};
+        closestOk = findClosestPedAny(pos, 45.0f, me, c);
+        if (closestOk && !isProtectedStoryPed(c, terr, wanted)) target = c;
+    }
+
+    if (!target.valid()) {
+        char diag[120];
+        std::snprintf(diag, sizeof(diag), "Sem alvo (nearby=%d closest=%d flow=%d)",
+                      nearbyValid, closestOk ? 1 : 0, leonida::isStoryMissionActive() ? 1 : 0);
+        logLine(diag);
         pushToast("CONFIG",
                   tr("Nenhum NPC valido por perto", "No valid NPC nearby", "Ningun NPC valido cerca", "Aucun PNJ valide proche", "Kein gueltiger NPC in der Naehe"),
-                  tr("Aproxime-se de um NPC fora de missao.", "Approach a non-mission NPC.", "Acercate a un NPC.", "Approchez d'un PNJ.", "Naehere dich einem NPC."),
-                  leonida::kColHonorBad, 2800, true);
+                  diag, leonida::kColHonorBad, 3600, true);
         return false;
     }
 
@@ -1166,10 +1260,15 @@ static bool promoteNearestLoadedNpcManual() {
     uint64_t mk = getEntityModel64(target);
     int cat = CAT_STREET, rTerr = terr;
     std::string facHint;
-    classifyModel(mk, isMissionEntitySafe(target), wanted, terr, cat, rTerr, facHint);
+    bool knownOp = false;
+    if (isIllegalOpCandidate(target, me, mk, terr, wanted, rTerr, facHint, knownOp)) {
+        cat = CAT_ILLEGAL_OP;
+    } else {
+        classifyModel(mk, isMissionEntitySafe(target), wanted, terr, cat, rTerr, facHint);
+    }
 
     int idx = promoteOrCaptureWorldNpc(target, mk, cat, rTerr, facHint, "rancor", "Promovido ao vivo no mapa", false, CAUSE_NONE);
-    engageActiveNemesisEncounter(idx, target, me, false);
+    engageActiveNemesisEncounter(idx, target, me, true);
     return true;
 }
 
@@ -1277,7 +1376,7 @@ static void pruneAndCoolProvokedNpcs(ULONGLONG now) {
     }
     for (size_t i = 0; i < g_allies.size(); ) {
         if (!g_allies[i].ped.valid() || !ENTITY::DOES_ENTITY_EXIST(g_allies[i].ped) || ENTITY::IS_ENTITY_DEAD(g_allies[i].ped)) {
-            if (g_allies[i].markerId >= 0) mapMarkerRemove(g_allies[i].markerId);
+            if (g_allies[i].markerId >= 0) vhMapMarkerRemove(g_allies[i].markerId);
             g_allies.erase(g_allies.begin() + static_cast<std::ptrdiff_t>(i));
             continue;
         }
@@ -1377,7 +1476,7 @@ static void applyDefuseToPed(Ped target, Ped me, ULONGLONG now) {
         AllyNpc* ally = findAllyByPed(target);
         if (!ally) {
             if (g_allies.size() >= 10) {
-                if (g_allies.front().markerId >= 0) mapMarkerRemove(g_allies.front().markerId);
+                if (g_allies.front().markerId >= 0) vhMapMarkerRemove(g_allies.front().markerId);
                 g_allies.erase(g_allies.begin());
             }
             g_allies.push_back(AllyNpc{target, tmk, tcat, 30, -1, 0});
@@ -1393,7 +1492,7 @@ static void applyDefuseToPed(Ped target, Ped me, ULONGLONG now) {
         }
 
         if (ally->friendship >= 60 && ally->markerId < 0) {
-            ally->markerId = mapMarkerAddForEntity(target, VH_MARKER_FRIENDLY);
+            ally->markerId = vhMapMarkerAddForEntity(target, VH_MARKER_FRIENDLY);
             adjustHonor(+4, tr("Novo aliado conquistado", "New ally befriended", "Nuevo aliado", "Nouvel allie", "Neuer Verbuendeter"));
             pushToast("AMIZADE",
                       tcat == CAT_POLICE
@@ -1760,8 +1859,8 @@ static void monitorWorldAndNemesis() {
         if (PED::GET_CLOSEST_PED(myPos, 4.5f, TRUE, TRUE, reinterpret_cast<uint64_t>(&nearShop), FALSE, TRUE, -1, 0) &&
             nearShop.valid() && ENTITY::DOES_ENTITY_EXIST(nearShop) && !ENTITY::IS_ENTITY_DEAD(nearShop)) {
             if (isShopBannedModel(getEntityModel64(nearShop))) {
-                blockGameKey(0x45); // E
-                blockGameKey(0x46); // F
+                vhBlockGameKey(0x45); // E
+                vhBlockGameKey(0x46); // F
                 blockGameInput(VH_BLOCK_PAD_NAV);
                 if (now - g_lastShopBanWarnMs > 4500) {
                     g_lastShopBanWarnMs = now;
@@ -1816,7 +1915,7 @@ static void monitorWorldAndNemesis() {
                     float dx = ap.x - myPos.x, dy = ap.y - myPos.y;
                     if (dx * dx + dy * dy <= 45.0f * 45.0f) {
                         a.lastAssistMs = now;
-                        giveWeapon(a.ped, (a.category == CAT_POLICE) ? kWeaponPistol : kWeaponShotgun);
+                        vhGiveWeapon(a.ped, (a.category == CAT_POLICE) ? kWeaponPistol : kWeaponShotgun);
                         if (nativeExists(0xF8453B7B0E991B7Bull)) TASK::TASK_COMBAT_PED(a.ped, aggressor, 0, 0, 16, 0);
                         pushToast("ALIADO",
                                   a.category == CAT_POLICE
@@ -2024,11 +2123,10 @@ static void monitorWorldAndNemesis() {
         return;
     }
 
-    // 2b. Chefe Nemesis Garantido em Operacoes Ilegais: ao chegar perto de qualquer Op. Ilegal (fora de missao da historia),
-    // ja promove/vincula automaticamente um chefe Nemesis pronto no local (funciona inclusive em interiores/galpoes)!
+    // 2b. Chefe Nemesis Garantido em Operacoes Ilegais: detecta tanto modelos conhecidos quanto qualquer guarda armado/hostil
+    // de script em Operacao Ilegal (via GET_PED_NEARBY_PEDS + GET_CLOSEST_PED + mira), inclusive em interiores!
     bool storyMissionNow = g_cfg.missionProtection && leonida::isStoryMissionActive();
-    if (g_cfg.opsAndMissions && !playerDead && !storyMissionNow && g_activeRivalIdx < 0 &&
-        (now - g_lastOpBossScanMs >= 1100) && nativeExists(0x8173B594DC070A03ull)) {
+    if (g_cfg.opsAndMissions && !playerDead && g_activeRivalIdx < 0 && (now - g_lastOpBossScanMs >= 1000)) {
         g_lastOpBossScanMs = now;
         bool onSameOpCooldown = false;
         if (g_lastOpBossDefeatedMs != 0 && (now - g_lastOpBossDefeatedMs < 45000ULL)) {
@@ -2041,10 +2139,24 @@ static void monitorWorldAndNemesis() {
             }
         }
         if (!onSameOpCooldown) {
-            struct { int count; int pad; Entity peds[24]; } opBuf{};
-            opBuf.count = 24;
-            PED::GET_PED_NEARBY_PEDS(me, reinterpret_cast<uint64_t>(&opBuf), -1);
-            int foundN = (opBuf.count > 0 && opBuf.count <= 24) ? opBuf.count : 24;
+            std::vector<Ped> opCandidates;
+            if (nativeExists(0x8173B594DC070A03ull)) {
+                struct { int count; int pad; Entity peds[24]; } opBuf{};
+                opBuf.count = 24;
+                PED::GET_PED_NEARBY_PEDS(me, reinterpret_cast<uint64_t>(&opBuf), -1);
+                int foundN = (opBuf.count > 0 && opBuf.count <= 24) ? opBuf.count : 24;
+                for (int i = 0; i < foundN; ++i) {
+                    if (opBuf.peds[i].valid()) opCandidates.push_back(opBuf.peds[i]);
+                }
+            }
+            {
+                Ped closest{};
+                if (findClosestPedAny(myPos, 65.0f, me, closest)) {
+                    opCandidates.push_back(closest);
+                }
+            }
+            Entity aimedOp = getPlayerAimedPed(me);
+            if (aimedOp.valid()) opCandidates.push_back(aimedOp);
 
             Ped bestPed{};
             uint64_t bestMk = 0;
@@ -2053,24 +2165,24 @@ static void monitorWorldAndNemesis() {
             int bestScore = -1;
             float bestDistSq = 75.0f * 75.0f;
 
-            for (int i = 0; i < foundN; ++i) {
-                Ped cand = opBuf.peds[i];
+            for (Ped cand : opCandidates) {
                 if (!cand.valid() || !ENTITY::DOES_ENTITY_EXIST(cand) || cand == me || isPedDefeated(cand)) continue;
                 if (findAllyByPed(cand) != nullptr) continue;
                 uint64_t cmk = getEntityModel64(cand);
                 if (cmk == 0) continue;
-                int ccat = CAT_STREET, cterr = curTerr;
+
+                int cterr = curTerr;
                 std::string cfac;
-                classifyModel(cmk, isMissionEntitySafe(cand), wanted, curTerr, ccat, cterr, cfac);
-                if (ccat != CAT_ILLEGAL_OP) continue;
+                bool knownOpModel = false;
+                if (!isIllegalOpCandidate(cand, me, cmk, curTerr, wanted, cterr, cfac, knownOpModel)) continue;
 
                 Vector3 cPos = ENTITY::GET_ENTITY_COORDS(cand, TRUE);
                 float dx = cPos.x - myPos.x, dy = cPos.y - myPos.y;
                 float d2 = dx * dx + dy * dy;
                 if (d2 > 75.0f * 75.0f) continue;
 
-                int score = isIllegalOpLeaderModel(cmk) ? 2 : 1;
-                if (findRivalByBoundPed(cand) >= 0) score = 3;
+                int score = isIllegalOpLeaderModel(cmk) ? 3 : (knownOpModel ? 2 : 1);
+                if (findRivalByBoundPed(cand) >= 0) score = 4;
                 if (score > bestScore || (score == bestScore && d2 < bestDistSq)) {
                     bestScore = score;
                     bestDistSq = d2;
@@ -2100,7 +2212,12 @@ static void monitorWorldAndNemesis() {
                         "operacao_ilegal", "Chefe de Operacao Ilegal em " + std::string(territoryName(bestTerr)),
                         false, CAUSE_NONE);
                 }
-                engageActiveNemesisEncounter(existingIdx, bestPed, me, isReturning, false);
+                char dbg[160];
+                std::snprintf(dbg, sizeof(dbg), "[NemesisMod] Chefe Op. Ilegal ativado: %s (model=0x%llX, storyFlow=%d)",
+                              g_rivals[existingIdx].name.c_str(), static_cast<unsigned long long>(bestMk), storyMissionNow ? 1 : 0);
+                logLine(dbg);
+                (void)isReturning;
+                engageActiveNemesisEncounter(existingIdx, bestPed, me, true, false);
                 requestSave(false);
                 return;
             }
@@ -2159,7 +2276,7 @@ static void monitorWorldAndNemesis() {
         }
 
         // 3b. Escaneia ate 24 NPCs proximos procurando quem sofreu dano do jogador
-        if (!storyMissionNow && nativeExists(0xEEBC537984918413ull)) {
+        if (nativeExists(0xEEBC537984918413ull)) {
             std::vector<Ped> candidates;
             if (nativeExists(0x8173B594DC070A03ull)) {
                 struct { int count; int pad; Entity peds[24]; } nb{};
@@ -2189,8 +2306,13 @@ static void monitorWorldAndNemesis() {
                 if (mk == 0) continue;
                 int cat = CAT_STREET, rTerr = curTerr;
                 std::string facHint;
-                classifyModel(mk, isMissionEntitySafe(cand), wanted, curTerr, cat, rTerr, facHint);
-                if (protectedCtx && cat != CAT_ILLEGAL_OP) continue;
+                bool knownOp = false;
+                if (isIllegalOpCandidate(cand, me, mk, curTerr, wanted, rTerr, facHint, knownOp)) {
+                    cat = CAT_ILLEGAL_OP;
+                } else {
+                    classifyModel(mk, isMissionEntitySafe(cand), wanted, curTerr, cat, rTerr, facHint);
+                }
+                if ((protectedCtx || storyMissionNow) && cat != CAT_ILLEGAL_OP) continue;
 
                 if (isPedDefeated(cand)) {
                     bool ko = isPedKnockedOut(cand) && (ENTITY::IS_ENTITY_DEAD(cand) == FALSE);
@@ -2364,7 +2486,7 @@ static void drawHudAndMenu() {
         drawHonorMeterBar(0.770f, 0.030f, 0.195f, g_honor, g_cfg.language);
     }
 
-    // Card do Rival Ativo no canto superior direito
+    // Card do Rival Ativo no canto superior direito + Placa 3D flutuante sobre a cabeca do chefe
     if (g_activeRivalIdx >= 0 && g_activeRivalIdx < static_cast<int>(g_rivals.size())) {
         const RivalProfile& r = g_rivals[g_activeRivalIdx];
         uint32_t accent = categoryAccentColor(r.category);
@@ -2383,18 +2505,57 @@ static void drawHudAndMenu() {
                       r.revenge);
         leonida::drawClippedText(line1, 0.641f, 0.031f, 0.0160f, 0.326f, categoryTitleColor(r.category), 0, 2);
         leonida::drawClippedText(line2, 0.641f, 0.059f, 0.0124f, 0.326f, leonida::kColTextSecondary, 0, 0);
+
+        if (g_cfg.worldPrompts3d && !g_menuOpen && g_activePed.valid() && ENTITY::DOES_ENTITY_EXIST(g_activePed) && !isPedDefeated(g_activePed)) {
+            Vector3 bossPos = ENTITY::GET_ENTITY_COORDS(g_activePed, TRUE);
+            Vector3 myPos3d = ENTITY::GET_ENTITY_COORDS(me, TRUE);
+            float ddx = bossPos.x - myPos3d.x, ddy = bossPos.y - myPos3d.y;
+            float distM = std::sqrt(ddx * ddx + ddy * ddy);
+            if (distM <= 80.0f) {
+                Vector3 headPos{bossPos.x, bossPos.y, bossPos.z + 1.18f};
+                float sx = 0.0f, sy = 0.0f;
+                if (leonida::worldToScreen(headPos, sx, sy)) {
+                    int curHp = nativeExists(0x158C3F087DC97878ull) ? ENTITY::GET_ENTITY_HEALTH(g_activePed) : g_activeMaxHp;
+                    int effHp = (curHp > 100) ? (curHp - 100) : curHp;
+                    int effMax = (g_activeMaxHp > 100) ? (g_activeMaxHp - 100) : g_activeMaxHp;
+                    if (effMax < 1) effMax = 1;
+                    float hpFrac = static_cast<float>(effHp) / static_cast<float>(effMax);
+                    if (hpFrac < 0.0f) hpFrac = 0.0f;
+                    if (hpFrac > 1.0f) hpFrac = 1.0f;
+
+                    const float bw = 0.145f;
+                    const float bh = 0.044f;
+                    float bx = sx - bw * 0.5f;
+                    float by = sy - bh;
+                    if (bx < 0.01f) bx = 0.01f;
+                    if (bx + bw > 0.99f) bx = 0.99f - bw;
+                    if (by < 0.09f) by = 0.09f;
+                    if (by + bh > 0.92f) by = 0.92f - bh;
+
+                    drawRect(bx, by, bw, bh, 0x090C12D8u);
+                    drawRect(bx, by, bw, 0.0024f, accent);
+                    std::string tag = r.name + " • " + rankLabelLang(g_cfg.language, r.category, r.rank);
+                    leonida::drawClippedText(tag, bx + 0.006f, by + 0.005f, 0.0124f, bw - 0.012f, categoryTitleColor(r.category), 0, 2);
+                    char meta[64];
+                    std::snprintf(meta, sizeof(meta), "$%d | %.0fm", r.bountyDollars(), distM);
+                    leonida::drawClippedText(meta, bx + 0.006f, by + 0.022f, 0.0102f, bw - 0.012f, leonida::kColTextSecondary, 0, 0);
+                    drawRect(bx + 0.006f, by + bh - 0.007f, bw - 0.012f, 0.0042f, 0x262B38FFu);
+                    drawRect(bx + 0.006f, by + bh - 0.007f, (bw - 0.012f) * hpFrac, 0.0042f, accent);
+                }
+            }
+        }
     }
 
     if (!g_menuOpen) return;
 
     // Bloqueia teclas e D-Pad/A/B do controle enquanto o Dossie esta aberto
-    blockGameKey(VK_UP);
-    blockGameKey(VK_DOWN);
-    blockGameKey(VK_LEFT);
-    blockGameKey(VK_RIGHT);
-    blockGameKey(VK_RETURN);
-    blockGameKey(VK_BACK);
-    blockGameKey(VK_ESCAPE);
+    vhBlockGameKey(VK_UP);
+    vhBlockGameKey(VK_DOWN);
+    vhBlockGameKey(VK_LEFT);
+    vhBlockGameKey(VK_RIGHT);
+    vhBlockGameKey(VK_RETURN);
+    vhBlockGameKey(VK_BACK);
+    vhBlockGameKey(VK_ESCAPE);
     blockGameInput(VH_BLOCK_PAD_NAV);
 
     const float x = 0.035f;
@@ -3140,7 +3301,7 @@ BOOL WINAPI DllMain(HMODULE mod, DWORD reason, LPVOID) {
         g_selfModule = mod;
         scriptRegister(mod, scriptMain);
         keyboardHandlerRegister(onKey);
-        unloadHandlerRegister(mod, onUnload);
+        nemesis::vhUnloadHandlerRegister(mod, onUnload);
     } else if (reason == DLL_PROCESS_DETACH) {
         keyboardHandlerUnregister(onKey);
         scriptUnregister(mod);

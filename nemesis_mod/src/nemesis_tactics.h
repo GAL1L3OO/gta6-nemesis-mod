@@ -1,6 +1,7 @@
 // Leonida Nemesis v1.1 — Taticas Reais de Combate GTA VI, Causa da Derrota, Cicatrizes, Bounty & Perseguicao (by LucVoid)
 #pragma once
 #include "natives.h"
+#include "vh_compat.h"
 #include "nemesis_models.h"
 #include <cmath>
 
@@ -163,7 +164,7 @@ inline int applyRivalTacticsAndBuffs(Ped ped, Ped me, const RivalProfile& r, boo
     }
 
     // 4. Arma adaptada (ex: escopeta se apanhou no soco antes)
-    giveWeapon(ped, weaponForRival(r));
+    vhGiveWeapon(ped, weaponForRival(r));
 
     // 5. Se o rival ja estiver dirigindo um veiculo e o jogador estiver de carro -> Perseguicao Veicular!
     if (startCombatImmediately) {
